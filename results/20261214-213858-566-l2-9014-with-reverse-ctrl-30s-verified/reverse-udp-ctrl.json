@@ -1,0 +1,1 @@
+{"target_hz":1000,"payload_bytes":64,"elapsed_s":30.0061,"sent":29923,"received":29923,"lost":0,"loss_pct":0,"rtt_ms_min":0.0768,"rtt_ms_p50":0.1775,"rtt_ms_p95":0.2954,"rtt_ms_p99":0.6715,"rtt_ms_p999":1.9952,"rtt_ms_max":7.7373}

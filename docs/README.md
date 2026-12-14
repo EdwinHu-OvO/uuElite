@@ -20,6 +20,10 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 - [GPUI 客户端技术栈与交互协议占位（2026-12-14）](records/2026-12-14-gpui-stack.md)：记录两端 UI 框架决定和空白协议文档入口。
 - [工具脚本目录约定（2026-12-14）](records/2026-12-14-tools-organization.md)：按职责域将脚本集中放入 `tools/`，并保持结果目录稳定。
 - [Thunderbolt 网桥基线测速（2026-12-14）](records/2026-12-14-thunderbolt-baseline.md)：已有实测结果、测试方向和结果限制。
+- [目标档 UDP 压测与 MTU 调优（2026-12-14）](records/2026-12-14-network-target-baseline.md)：9000 MTU 对齐、目标码率探测结果和当前未通过结论。
+- [原始以太网帧探测（2026-12-14）](records/2026-12-14-raw-ethernet-probe.md)：初轮 Mac pcap 注入与 Windows Npcap 时序未对齐记录（已被下条完整复测替代）。
+- [原始 Ethernet II 巨帧带宽与丢包实测（2026-12-14）](records/2026-12-14-raw-ethernet-throughput.md)：同步 L2 穿透确认、帧长 PPS 缩放、9014B 目标档 3×30s 零丢包与 1000 Hz 反向控制并发实测。
+- [MTU 16000 平滑 Pacing UDP 压测与延迟实测（2026-12-14）](records/2026-12-14-udp-mtu16000-baseline.md)：15,972B 零特权纯 UDP 达到 18.96 Gbps 链路上限（99.85%）、14.76–17.7 Gbps 30s 零丢包及 0.17–0.42 ms 双向控制/NACK RTT。
 
 ## 记录规范
 

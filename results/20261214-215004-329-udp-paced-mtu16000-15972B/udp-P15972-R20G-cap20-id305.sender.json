@@ -1,0 +1,1 @@
+{"source_ip":"169.254.161.184","dest_ip":"169.254.40.73","port":52099,"stream_id":305,"payload_bytes":15972,"target_udp_gbps":20.0000,"max_catchup_us":20,"actual_sndbuf":4194304,"elapsed_s":5.000001,"frames":781250,"sent_bytes":12478125000,"udp_gbps":19.964996,"app_gbps":19.934996,"l2_gbps":20.017496,"enobufs_errors":0,"other_errors":0,"first_errno":0}

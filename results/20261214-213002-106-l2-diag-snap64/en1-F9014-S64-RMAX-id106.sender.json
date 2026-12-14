@@ -1,0 +1,1 @@
+{"interface":"en1","ethertype":"0x88B5","stream_id":106,"frame_bytes":9014,"target_l2_gbps":0.0000,"elapsed_s":5.000000,"frames":2674894,"sent_bytes":24111494516,"l2_gbps":38.578391,"payload_gbps":38.415758,"wire_gbps":38.663988,"send_errors":0,"enobufs_errors":0,"other_errors":0,"first_errno":0}

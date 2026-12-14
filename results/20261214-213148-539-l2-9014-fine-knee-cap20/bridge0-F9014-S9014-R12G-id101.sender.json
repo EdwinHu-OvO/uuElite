@@ -1,0 +1,1 @@
+{"interface":"bridge0","ethertype":"0x88B5","stream_id":101,"frame_bytes":9014,"target_l2_gbps":12.0000,"elapsed_s":5.000000,"frames":831796,"sent_bytes":7497809144,"l2_gbps":11.996495,"payload_gbps":11.945921,"wire_gbps":12.023112,"send_errors":0,"enobufs_errors":0,"other_errors":0,"first_errno":0}

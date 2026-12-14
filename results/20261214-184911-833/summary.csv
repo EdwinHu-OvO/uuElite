@@ -1,0 +1,3 @@
+"Phase","Direction","PayloadBytes","ParallelStreams","RequestedGbps","ReceiverGbps","SenderGbps","LostPackets","Packets","LostPercent","JitterMs","WindowsIP","MacIP","WindowsIpMtu","LinkSpeed"
+"payload-scan","MacToWindows","1472","1","1","1.0001","1","221","425402","0.05194902883523696","0.011926268193400747","169.254.40.73","169.254.161.184","4070","20 Gbps"
+"rate-scan","MacToWindows","1472","2","5","2.727","3.1509","353437","2670037","13.201661726211109","0.0069948943576092","169.254.40.73","169.254.161.184","4070","20 Gbps"

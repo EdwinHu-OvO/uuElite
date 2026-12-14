@@ -13,3 +13,80 @@
 ```
 
 默认测量结果仍写入仓库根目录 `results/<时间戳>/`。使用 `-SelfTest` 时，回环测试结果写入系统临时目录，不会测量雷电链路。详细历史结果和限制见 [测速记录](../../docs/records/2026-12-14-thunderbolt-baseline.md)。
+
+## UDP 载荷与码率压测
+
+脚本：[Test-ThunderboltUdp.ps1](Test-ThunderboltUdp.ps1)
+
+在 Mac 的 Thunderbolt Bridge 地址上启动 iperf3 服务端，然后从仓库根目录运行：
+
+```powershell
+iperf3 -s -B <Mac 网桥 IPv4> -p 5201
+```
+
+```powershell
+.\tools\network\Test-ThunderboltUdp.ps1 -MacIP 169.254.161.184
+```
+
+脚本读取 Windows 雷电接口的 IP MTU，先以 1 Gbit/s 扫描多个 UDP 数据报长度，再按 5、10、14.8、17.7 Gbit/s 对最大可用载荷做双向阶梯压测。`-ParallelStreams 4` 会将总目标码率平均分配给 4 路 UDP 流，用于避开单流 CPU/队列瓶颈；默认 `-SocketBuffer 4M` 用于减少 socket 缓冲区耗尽，`-PacingTimerUs 100` 用于降低发送突发，实际效果仍需测量。可用 `-DurationSeconds`、`-RatesGbps`、`-Direction`、`-ParallelStreams`、`-SocketBuffer`、`-PacingTimerUs` 和 `-UdpPayloadBytes` 调整测试范围。每次运行的 JSON、stderr 和 `summary.csv` 写入仓库根目录 `results/<时间戳>/`。压测会占用大量链路带宽，运行期间不要用该接口承载其他流量。
+
+## 设计目标档测试
+
+附件方案的 9 KB MTU、24 字节应用头和 8948 字节应用载荷对应约 8972 字节 UDP payload。两端 MTU 对齐并确认 DF 探测成功后，使用 4 路流测试 Mac → Windows 主方向：
+
+```powershell
+.\tools\network\Test-ThunderboltUdp.ps1 -MacIP 169.254.161.184 -Direction MacToWindows -DurationSeconds 30 -ParallelStreams 1 -SocketBuffer 8M -PacingTimerUs 10 -RatesGbps @(14.76) -UdpPayloadBytes @(8972)
+```
+
+这只是目标档探测命令；当前 iperf3 实测尚未满足丢包门槛，因此不能当作产品默认配置。
+
+## 平滑 Pacing UDP 压测（零特权，支持 MTU 9000 / 16000）
+
+发送端源码：[udp-pacing-sender.c](udp-pacing-sender.c)（标准 POSIX `send()` + `IP_DONTFRAG` + `--max-catchup-us`）；Windows 接收端：[Test-ThunderboltUdpPaced.ps1](Test-ThunderboltUdpPaced.ps1)（直接调用 `ws2_32.dll` `recv()` + 64 MiB `SO_RCVBUF`）；SSH 自动编排：[Invoke-ThunderboltUdpPacedSweep.ps1](Invoke-ThunderboltUdpPacedSweep.ps1)。两端均无需 root/BPF 或 Npcap。
+
+在 Mac 编译发送端：
+
+```sh
+clang -O3 -Wall -Wextra -std=c11 /tmp/uuelite-udp-pacing-sender.c -lm -o /tmp/uuelite-udp-pacing-sender
+```
+
+Mac 雷电网桥（`bridge0` / `en1` / `en2`）配置为 MTU 16000 后，从 Windows 仓库根目录运行 15,972B 不分片 UDP 持续扫频：
+
+```powershell
+.\tools\network\Invoke-ThunderboltUdpPacedSweep.ps1 -RatesGbps @(14.76, 16.0, 17.7) -PayloadBytes 15972 -DurationSeconds 30 -MaxCatchupUs 20 -RunTag 'udp-paced-mtu16000-sustained-30s'
+```
+
+完整实测与双向控制/NACK RTT 结果见 [MTU 16000 平滑 Pacing UDP 实测记录](../../docs/records/2026-12-14-udp-mtu16000-baseline.md)。是否满足 30 分钟长稳门槛仍按 [Roadmap](../../docs/roadmap.md) 验收。
+
+## 原始 Ethernet 帧压测与自动同步扫频
+
+发送器源码：[raw-ethernet-sender.c](raw-ethernet-sender.c)；Windows 接收器：[Test-ThunderboltRawEthernet.ps1](Test-ThunderboltRawEthernet.ps1)；SSH 自动同步编排脚本：[Invoke-ThunderboltRawEthernetSweep.ps1](Invoke-ThunderboltRawEthernetSweep.ps1)。发送器用 Mac libpcap/BPF 注入自定义 EtherType（默认 `0x88B5`）的 Ethernet II 帧，不生成 IP/UDP 头，支持 `--stream-id` 隔离轮次和 `--max-catchup-us` 抑制发端调度追赶突发；接收器使用零分配 `unsafe` 指针解析、Npcap 大缓冲（默认 128 MiB 内核缓冲 / 8 MiB 用户缓冲 / 512 KiB `mintocopy`），支持全载荷抽检、连续丢包长度分布和 `ReadyFile`/`StopFile` 同步。
+
+### 自动化 SSH 同步扫频（推荐）
+
+先在 Mac 上把 `/dev/bpf*` 授权给 `access_bpf` 组（`sudo chgrp access_bpf /dev/bpf* && sudo chmod g+rw /dev/bpf*`），编译发送器到 `/tmp/uuelite-raw-ethernet-sender`：
+
+```sh
+clang -O3 -Wall -Wextra -std=c11 /tmp/uuelite-raw-ethernet-sender.c -lpcap -lm -o /tmp/uuelite-raw-ethernet-sender
+```
+
+随后在 Windows 仓库根目录执行自动同步扫频（结果写入 `results/<时间戳>-<RunTag>/`）：
+
+```powershell
+.\tools\network\Invoke-ThunderboltRawEthernetSweep.ps1 -Interfaces @('bridge0','en1') -RatesGbps @(14.76, 17.7) -FrameBytes 9014 -SnapLen 9014 -MaxCatchupUs 20 -DurationSeconds 30 -RunTag 'l2-9014-sustained-30s'
+```
+
+### 手动单次测量
+
+也可在两个终端手动配合运行：Windows 先启动接收器，看到 `Capturing ...` 后在 Mac 执行发送命令：
+
+```powershell
+$runId = Get-Date -Format 'yyyyMMdd-HHmmss'
+.\tools\network\Test-ThunderboltRawEthernet.ps1 -RunId $runId -DurationSeconds 60 -SnapLen 9014 -ExpectedFrameBytes 9014 -StreamId 1
+```
+
+```sh
+/tmp/uuelite-raw-ethernet-sender --interface bridge0 --source 36:8b:18:92:5e:40 --destination 12:74:41:41:39:58 --seconds 30 --gbps 14.76 --frame-bytes 9014 --stream-id 1 --max-catchup-us 20
+```
+
+最新完整实测与限制见 [原始 Ethernet II 巨帧带宽与丢包实测](../../docs/records/2026-12-14-raw-ethernet-throughput.md)。

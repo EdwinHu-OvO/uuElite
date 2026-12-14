@@ -1,0 +1,26 @@
+{
+	"start":	{
+		"connected":	[],
+		"version":	"iperf 3.22.1",
+		"system_info":	"CYGWIN_NT-10.0-26300 EdwinGENE 3.6.12-1.x86_64 2026-10-26 00:32 UTC x86_64",
+		"timestamp":	{
+			"time":	"Mon, 14 Dec 2026 12:20:16 GMT",
+			"timesecs":	1797250816,
+			"timemillisecs":	1797250816332
+		},
+		"connecting_to":	{
+			"host":	"169.254.161.184",
+			"port":	5201
+		},
+		"cookie":	"ep3aq3wx3xucovnzjt2qwv7qzcil26stwyyq",
+		"target_bitrate":	1000000000,
+		"fq_rate":	0,
+		"sock_bufsize":	16777216,
+		"sndbuf_actual":	16777216,
+		"rcvbuf_actual":	16777216
+	},
+	"intervals":	[],
+	"end":	{
+	},
+	"error":	"unable to read from stream socket: Resource temporarily unavailable"
+}
