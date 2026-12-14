@@ -1,0 +1,2 @@
+sender_config max_udp_payload=15972 max_catchup_us=20 sndbuf_bytes=4194304
+sender_done frames=8858 packets=7085926 retransmitted=35385 nacks_received=33325 retransmit_errors=0 pacer_resets=4277 send_errors=0 bytes=110427071172 udp_gbps=14.723 payload_gbps=14.693 elapsed_s=60.001

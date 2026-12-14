@@ -1,0 +1,12 @@
+sender_config max_udp_payload=15972 max_catchup_us=20 sndbuf_bytes=4194304
+sender frames=144 packets=115200 retransmitted=488 nacks=456 resets=42 send_errors=0 udp_gbps=14.641 payload_gbps=14.611
+sender frames=288 packets=230400 retransmitted=1059 nacks=831 resets=108 send_errors=0 udp_gbps=14.684 payload_gbps=14.654
+sender frames=432 packets=345600 retransmitted=1774 nacks=1144 resets=158 send_errors=0 udp_gbps=14.698 payload_gbps=14.668
+sender frames=576 packets=460800 retransmitted=2095 nacks=1454 resets=186 send_errors=0 udp_gbps=14.710 payload_gbps=14.680
+sender frames=720 packets=576000 retransmitted=3216 nacks=1958 resets=244 send_errors=0 udp_gbps=14.712 payload_gbps=14.682
+sender frames=864 packets=691200 retransmitted=4157 nacks=2322 resets=301 send_errors=0 udp_gbps=14.713 payload_gbps=14.683
+sender frames=1008 packets=806400 retransmitted=5024 nacks=2659 resets=353 send_errors=0 udp_gbps=14.714 payload_gbps=14.684
+sender frames=1152 packets=921600 retransmitted=6236 nacks=3262 resets=420 send_errors=0 udp_gbps=14.714 payload_gbps=14.684
+sender frames=1296 packets=1036800 retransmitted=6823 nacks=3808 resets=447 send_errors=0 udp_gbps=14.718 payload_gbps=14.688
+sender frames=1440 packets=1152000 retransmitted=7378 nacks=4330 resets=496 send_errors=0 udp_gbps=14.720 payload_gbps=14.690
+sender_done frames=1476 packets=1180741 retransmitted=7531 nacks_received=4476 retransmit_errors=0 pacer_resets=502 send_errors=0 bytes=18400673952 udp_gbps=14.720 payload_gbps=14.690 elapsed_s=10.000

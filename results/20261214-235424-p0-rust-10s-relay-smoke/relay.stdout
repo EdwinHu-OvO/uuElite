@@ -1,0 +1,3 @@
+relay_ready video=169.254.40.73:47000 -> 127.0.0.1:47002 nack=127.0.0.1:47003 -> 169.254.161.184:47001 recv_buffer=67108864
+relay_stats elapsed_s=10 video_datagrams=595756 video_bytes=9321441420 nacks=23565 errors=0
+relay_stats elapsed_s=15 video_datagrams=872201 video_bytes=13633799772 nacks=29137 errors=0

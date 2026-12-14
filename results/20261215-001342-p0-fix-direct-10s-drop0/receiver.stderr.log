@@ -1,0 +1,8 @@
+receiver datagrams=100000 dropped=0 completed=125 verified=125 nacks=0 nack_rec_pkts=0 stale=0 expired=0
+receiver datagrams=200000 dropped=0 completed=249 verified=249 nacks=26 nack_rec_pkts=142 stale=0 expired=1
+receiver datagrams=300000 dropped=0 completed=374 verified=374 nacks=47 nack_rec_pkts=626 stale=12 expired=1
+receiver datagrams=400000 dropped=0 completed=498 verified=498 nacks=62 nack_rec_pkts=965 stale=12 expired=2
+receiver datagrams=500000 dropped=0 completed=623 verified=623 nacks=66 nack_rec_pkts=1056 stale=12 expired=2
+receiver datagrams=600000 dropped=0 completed=748 verified=748 nacks=93 nack_rec_pkts=1715 stale=12 expired=2
+receiver datagrams=700000 dropped=0 completed=873 verified=873 nacks=118 nack_rec_pkts=2325 stale=12 expired=2
+receiver datagrams=800000 dropped=0 completed=998 verified=998 nacks=118 nack_rec_pkts=2325 stale=12 expired=2

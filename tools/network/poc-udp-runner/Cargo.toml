@@ -1,0 +1,20 @@
+[package]
+name = "poc-udp-runner"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+stream-core = { path = "../../../crates/stream-core" }
+stream-protocol = { path = "../../../crates/stream-protocol" }
+socket2 = "0.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Networking_WinSock", "Win32_System_Threading"] }
+
+[lints.rust]
+unsafe_code = "deny"

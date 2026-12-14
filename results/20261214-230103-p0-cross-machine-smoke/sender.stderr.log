@@ -1,0 +1,5 @@
+sender frames=144 packets=115200 payload_gbps=12.188
+sender frames=288 packets=230400 payload_gbps=12.552
+sender frames=432 packets=345600 payload_gbps=12.674
+sender frames=576 packets=460800 payload_gbps=12.748
+sender_done frames=642 packets=513600 bytes=8003942400 elapsed_s=5.004

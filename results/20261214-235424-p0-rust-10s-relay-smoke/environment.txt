@@ -1,0 +1,1 @@
+Windows NlMtu=16000; Mac bridge0 MTU=16000; PowerShell relay; app-drop=5/1000; target=14.76 Gbps; duration=10s

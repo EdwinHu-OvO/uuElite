@@ -27,6 +27,7 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 - [原始 Ethernet II 巨帧带宽与丢包实测（2026-12-14）](records/2026-12-14-raw-ethernet-throughput.md)：同步 L2 穿透确认、帧长 PPS 缩放、9014B 目标档 3×30s 零丢包与 1000 Hz 反向控制并发实测。
 - [MTU 16000 平滑 Pacing UDP 压测与延迟实测（2026-12-14）](records/2026-12-14-udp-mtu16000-baseline.md)：15,972B 零特权纯 UDP 达到 18.96 Gbps 链路上限（99.85%）、14.76–17.7 Gbps 30s 零丢包及 0.17–0.42 ms 双向控制/NACK RTT。
 - [传输层最终决策方案（2026-12-14）](records/2026-12-14-transport-final-decision.md)：正式定案采用 MTU 16000 零特权平滑 UDP + 限时 NACK，冻结核心传输参数并放弃 Raw Ethernet 主路径。
+- [P0 跨机 UDP/NACK 吞吐与零完成帧问题修复及实测（2026-12-15）](records/2026-12-15-p0-udp-nack-fix.md)：定位并修复虚假 NACK 风暴、帧超时、Pacer 相位漂移、热路径分配与 Windows stderr 阻塞问题，在无 relay 直连 60s 14.80 Gbps 实测中达到 99.46% NACK 恢复率与内存零增长。
 
 ## 记录规范
 

@@ -1,0 +1,5 @@
+receiver datagrams=100000 dropped=491 completed=0 nacks=4568 stale=6570 expired=153
+receiver datagrams=200000 dropped=993 completed=0 nacks=9770 stale=6922 expired=320
+receiver datagrams=300000 dropped=1496 completed=0 nacks=14998 stale=7706 expired=487
+receiver datagrams=400000 dropped=2002 completed=0 nacks=20125 stale=9655 expired=653
+receiver datagrams=500000 dropped=2492 completed=0 nacks=25393 stale=10815 expired=822

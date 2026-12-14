@@ -1,0 +1,1 @@
+Direct Mac->Windows MTU 16000 (no relay); Mac bridge0=169.254.161.184; Win Ethernet5=169.254.40.73; target=14.76 Gbps; max_catchup_us=20; app-drop=5/1000; duration=10s

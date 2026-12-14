@@ -1,0 +1,1 @@
+{"datagrams":8757385,"injected_drop":43885,"accepted":8688277,"duplicates":20025,"completed_frames":0,"nacks_sent":440867,"nack_recovered_slices":422,"expired_frames":19393,"parse_errors":0,"recv_buffer_bytes":67108864,"elapsed_s":65.005}

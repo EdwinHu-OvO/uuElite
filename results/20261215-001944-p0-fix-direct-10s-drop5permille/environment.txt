@@ -1,0 +1,1 @@
+Direct Mac->Windows MTU 16000; target=14.76 Gbps; max_catchup_us=20; app-drop=5/1000; duration=10s

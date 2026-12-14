@@ -1,0 +1,11 @@
+sender_config max_udp_payload=15972 sndbuf_bytes=4194304
+sender frames=144 packets=115200 send_errors=0 payload_gbps=12.549
+sender frames=288 packets=230400 send_errors=0 payload_gbps=12.994
+sender frames=432 packets=345600 send_errors=0 payload_gbps=13.160
+sender frames=576 packets=460800 send_errors=0 payload_gbps=13.241
+sender frames=720 packets=576000 send_errors=0 payload_gbps=13.299
+sender frames=864 packets=691200 send_errors=0 payload_gbps=13.336
+sender frames=1008 packets=806400 send_errors=0 payload_gbps=13.358
+sender frames=1152 packets=921600 send_errors=0 payload_gbps=13.379
+sender frames=1296 packets=1036800 send_errors=0 payload_gbps=13.399
+sender_done frames=1347 packets=1077600 send_errors=0 bytes=16793318400 elapsed_s=10.001

@@ -40,6 +40,28 @@ iperf3 -s -B <Mac 网桥 IPv4> -p 5201
 
 这只是目标档探测命令；当前 iperf3 实测尚未满足丢包门槛，因此不能当作产品默认配置。
 
+## Rust P0 UDP/NACK 验证器
+
+验证器位于 [poc-udp-runner](poc-udp-runner/)；协议与接收/发送核心仍在纯 Rust crate 中。它在 macOS 和 Windows 上对 IPv4 socket 设置 `IP_DONTFRAG` / `IP_DONTFRAGMENT`，并报告实际 socket 缓冲区。构建与测试：
+
+```powershell
+cargo run -p poc-udp-runner --release -- sender --bind 169.254.161.184:47000 --peer 169.254.40.73:47000 --control-bind 169.254.161.184:47001 --seconds 60 --gbps 14.76
+```
+
+```powershell
+cargo run -p poc-udp-runner --release -- receiver --bind 169.254.40.73:47000 --control-bind 169.254.40.73:47001 --control-peer 169.254.161.184:47001 --seconds 65 --drop-permille 5
+```
+
+接收端在启动发端前运行，默认关闭热循环内的周期性 stderr 输出以避免 Windows 重定向 I/O 阻塞（需要进度输出时可加 `--verbose-progress`）。`--drop-permille 5` 在接收应用层按约 0.5% 随机丢弃数据报（含重传包），用于验证真实反向 NACK 往返；该注入点不模拟网卡/驱动层丢包。结果由接收器 JSON 输出和两端标准错误日志组成，必须存入新的 `results/<时间戳>/` 子目录。
+
+主测试路径应优先通过已授权的 Windows 防火墙规则直连运行 `poc-udp-runner.exe`（无需中转）。仅在临时无法配置防火墙规则的受限环境下，才可使用 [Start-PocUdpRelay.ps1](Start-PocUdpRelay.ps1) 作为备用用户态转发器，且相关结果必须单独注明，不能替代直连验收。PowerShell relay 需先启动：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\network\Start-PocUdpRelay.ps1 -DurationSeconds 75
+```
+
+然后让 Rust 接收器监听 `127.0.0.1:47002`、控制端口绑定 `127.0.0.1:47004` 并把 NACK 发往 `127.0.0.1:47003`。
+
 ## 平滑 Pacing UDP 压测（零特权，支持 MTU 9000 / 16000）
 
 发送端源码：[udp-pacing-sender.c](udp-pacing-sender.c)（标准 POSIX `send()` + `IP_DONTFRAG` + `--max-catchup-us`）；Windows 接收端：[Test-ThunderboltUdpPaced.ps1](Test-ThunderboltUdpPaced.ps1)（直接调用 `ws2_32.dll` `recv()` + 64 MiB `SO_RCVBUF`）；SSH 自动编排：[Invoke-ThunderboltUdpPacedSweep.ps1](Invoke-ThunderboltUdpPacedSweep.ps1)。两端均无需 root/BPF 或 Npcap。

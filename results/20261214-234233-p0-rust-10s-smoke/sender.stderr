@@ -1,0 +1,2 @@
+sender_config max_udp_payload=15972 sndbuf_bytes=4194304
+Error: Os { code: 55, kind: Uncategorized, message: "No buffer space available" }
