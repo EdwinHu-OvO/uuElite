@@ -12,6 +12,7 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 
 ## 协议
 
+- [视频传输协议 v1](protocol/video-transport-v1.md)：P0 冻结草案，定义 32 字节公共包头、Hello/HelloAck/Nack 线格式及会话与有界重传语义。
 - [交互协议](protocol/interaction.md)：空白草稿，供后续逐步定义 Windows → macOS 输入控制消息。
 
 ## 过程记录
