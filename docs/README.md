@@ -1,0 +1,26 @@
+# 文档索引
+
+Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再按任务查看下列资料。过程记录和架构决策统一放在 `docs/records/`，新增记录后同步更新本索引。
+
+## 设计
+
+- [系统设计摘要](design/system-overview.md)：目标场景、模块职责、初始技术假设和待验证项。
+- [架构设计](design/architecture.md)：运行时数据流、组件职责、包/FEC/缓冲策略、安全边界和验证条件。
+- [技术栈](design/technology-stack.md)：两端 GPUI 客户端、Rust 核心和各平台媒体 API 的分层与版本策略。
+- [Roadmap](roadmap.md)：按依赖阶段安排工作、产物和退出标准。
+
+## 协议
+
+- [交互协议](protocol/interaction.md)：空白草稿，供后续逐步定义 Windows → macOS 输入控制消息。
+
+## 过程记录
+
+- [项目骨架与模块边界（2026-12-14）](records/2026-12-14-project-scaffold.md)：初始目录结构、Rust 与原生模块职责和待定接口。
+- [架构设计与 Roadmap（2026-12-14）](records/2026-12-14-architecture-roadmap.md)：记录如何将方案整理成可验证架构和阶段门。
+- [GPUI 客户端技术栈与交互协议占位（2026-12-14）](records/2026-12-14-gpui-stack.md)：记录两端 UI 框架决定和空白协议文档入口。
+- [工具脚本目录约定（2026-12-14）](records/2026-12-14-tools-organization.md)：按职责域将脚本集中放入 `tools/`，并保持结果目录稳定。
+- [Thunderbolt 网桥基线测速（2026-12-14）](records/2026-12-14-thunderbolt-baseline.md)：已有实测结果、测试方向和结果限制。
+
+## 记录规范
+
+使用 `YYYY-MM-DD-topic.md` 命名。记录应包含背景、做出的决定或观察、证据来源、限制和后续动作。区分目标、估算和实测；需要保留的原始结果放在 `results/`，文档记录链接到它们，不复制或覆盖原始数据。

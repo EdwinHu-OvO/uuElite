@@ -1,0 +1,7 @@
+/target/
+/build/
+/dist/
+*.xcuserstate
+DerivedData/
+.vs/
+out/

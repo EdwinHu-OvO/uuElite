@@ -1,0 +1,12 @@
+[package]
+name = "stream-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared session and streaming logic for uuElite"
+
+[dependencies]
+stream-protocol = { path = "../stream-protocol" }
+
+[lints]
+workspace = true
