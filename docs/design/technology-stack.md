@@ -50,7 +50,7 @@ GPUI 的控制窗口和 DXGI 视频 swap chain 需要在 R0 原型里验证窗�
 ## 性能与开发工具
 
 - **视频格式**：候选 8×1 96-bit 编码由 Rust CPU 参考实现定义，再由 Metal 与 HLSL 实现；位布局与误差策略尚未冻结。
-- **传输**：候选定长 UDP + Slice XOR；实际包头、MTU 和 FEC 配置等待 UDP 链路验证。
+- **传输**：已定案采用零特权标准 IPv4/UDP + MTU 16000（默认 15,972B 不分片载荷，`IP_DONTFRAG=1`）+ 平滑 pacing（`max_catchup_us=20 µs`，Mac `SO_SNDBUF=4 MiB`、Win `SO_RCVBUF=64 MiB`）+ 限时 1-RTT NACK 兜底（单 XOR 保留为协议可选扩展）；详见 [传输层最终决策方案](../records/2026-12-14-transport-final-decision.md)。
 - **测量**：Rust/PowerShell 工具与平台 GPU 时间戳；结果和运行配置归档在 `results/`。
 - **构建矩阵**：分别在 macOS 与 Windows 主机上构建和运行 GPUI 客户端、平台媒体路径与 workspace；不将单平台成功当作跨平台通过。
 - **GPUI 升级策略**：锁版本或上游 commit，记录更新原因，先通过两平台 UI smoke build，再合入共享 UI 变化。

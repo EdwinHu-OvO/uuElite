@@ -8,6 +8,7 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 - [架构设计](design/architecture.md)：运行时数据流、组件职责、包/FEC/缓冲策略、安全边界和验证条件。
 - [技术栈](design/technology-stack.md)：两端 GPUI 客户端、Rust 核心和各平台媒体 API 的分层与版本策略。
 - [Roadmap](roadmap.md)：按依赖阶段安排工作、产物和退出标准。
+- [PoC 实现执行计划（2026-12-14）](plans/2026-12-14-poc-implementation-plan.md)：面向执行的分阶段 PoC 计划（P0–P4），覆盖协议 v1、平台探针、低档位纵向切片、12 bpp 编解码与 4K144 验收。
 
 ## 协议
 
@@ -24,6 +25,7 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 - [原始以太网帧探测（2026-12-14）](records/2026-12-14-raw-ethernet-probe.md)：初轮 Mac pcap 注入与 Windows Npcap 时序未对齐记录（已被下条完整复测替代）。
 - [原始 Ethernet II 巨帧带宽与丢包实测（2026-12-14）](records/2026-12-14-raw-ethernet-throughput.md)：同步 L2 穿透确认、帧长 PPS 缩放、9014B 目标档 3×30s 零丢包与 1000 Hz 反向控制并发实测。
 - [MTU 16000 平滑 Pacing UDP 压测与延迟实测（2026-12-14）](records/2026-12-14-udp-mtu16000-baseline.md)：15,972B 零特权纯 UDP 达到 18.96 Gbps 链路上限（99.85%）、14.76–17.7 Gbps 30s 零丢包及 0.17–0.42 ms 双向控制/NACK RTT。
+- [传输层最终决策方案（2026-12-14）](records/2026-12-14-transport-final-decision.md)：正式定案采用 MTU 16000 零特权平滑 UDP + 限时 NACK，冻结核心传输参数并放弃 Raw Ethernet 主路径。
 
 ## 记录规范
 
