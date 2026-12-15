@@ -53,12 +53,12 @@ cargo build --locked --release -p windows-present-probe
 ```bash
 cargo build --locked --release -p macos-capture-probe
 bash tools/platform/Bundle-CaptureProbe.sh release
-bash tools/platform/Run-MacStream.sh 650 800
+bash tools/platform/Run-MacStream.sh 650 1400
 # 另行验证发端的 stop/start/reconnect：
-bash tools/platform/Run-MacStream.sh 80 800 1
+bash tools/platform/Run-MacStream.sh 80 1400 1
 ```
 
-`800` 是包内发送 pacing 的 **MB/s（十进制字节）**，并非 Mbps。平均流量由真实采集帧率决定。脚本创建独立时间戳结果目录，写入每秒指标、每两秒内存与 CPU。先开接收端再开发送端；已有 Mac 应用应先关闭。脚本不自动覆盖结果。`UUELITE_PEER` / `UUELITE_BIND` 可覆盖对端/本地 IPv4，固定视频口 47000、控制口 47001。Windows 防火墙须允许当前 release 程序的这两个 UDP 端口；本次规则已由用户配置。
+`1400` 是包内发送 pacing 的 **MB/s（十进制字节，对应 11.2 Gbps 瞬时预算，远低于 P0 验证的 14.76–17.7 Gbps 零丢包上限）**，并非 Mbps。平均流量由真实采集帧率决定。脚本创建独立时间戳结果目录，写入每秒指标、每两秒内存与 CPU。先开接收端再开发送端；已有 Mac 应用应先关闭。脚本不自动覆盖结果。`UUELITE_PEER` / `UUELITE_BIND` 可覆盖对端/本地 IPv4，固定视频口 47000、控制口 47001。Windows 防火墙须允许当前 release 程序的这两个 UDP 端口；本次规则已由用户配置。
 
 直接以 `--stream` 启动显示真实 Start / Stop / Reconnect 控制；`UUELITE_AUTOSTART=1` 自动开始，`UUELITE_SECONDS=0` 不自动结束。关闭任一 Windows 窗口会取消并等待网络、GPU、统计线程退出。Mac `UUELITE_ANIMATE=1` 为采集提供动态刺激。测试变量 `UUELITE_TEST_FAULTS=1`、`UUELITE_TEST_RESIZE=1` 仅用于验证，正常运行应关闭。
 

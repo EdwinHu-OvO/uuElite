@@ -1,0 +1,7 @@
+{
+    "drop_permille":  0,
+    "seconds":  65,
+    "build":  "release",
+    "resize":  true,
+    "faults":  false
+}
