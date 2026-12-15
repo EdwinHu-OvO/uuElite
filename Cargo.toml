@@ -4,6 +4,7 @@ members = [
     "crates/stream-core",
     "crates/stream-protocol",
     "tools/network/poc-udp-runner",
+    "crates/poc-control",
 ]
 
 [workspace.package]
