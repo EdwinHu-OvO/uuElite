@@ -1,4 +1,4 @@
-# P1 平台探针
+# 平台探针与 P2 串流
 
 从仓库根目录运行，固定工具链见 `rust-toolchain.toml`，依赖见 Cargo.lock。
 
@@ -33,6 +33,33 @@ bash tools/platform/Run-MacCaptureProbes.sh
 
 ## GPUI
 
-两端相同代码；`UUELITE_PEER` 配置显示的对端 IP，端口 47000/47001 沿用 P0 默认值。P1 按钮控制本地诊断计时，网络指标尚未接入，真实启停流在 P2 实现。`UUELITE_SMOKE_SECONDS=15` 自动退出并输出启动/首轮渲染/完成日志。
+两端相同代码；`UUELITE_PEER` 配置对端 IP，端口 47000/47001 沿用 P0 默认值。独立 `poc-control` 仍为本地诊断；平台程序的 `--stream` 模式接入真实 P2 启停与网络指标。`UUELITE_SMOKE_SECONDS=15` 自动退出并输出启动/首轮渲染/完成日志。
 
 macOS 使用 `gpui_platform/runtime_shaders`，不要求离线 `metal` 编译器；采集 bindings 的 Swift compatibility 库由平台 build.rs 经 xcrun 定位，支持完整 Xcode 与 CLT 安装。
+
+## P2 1080p60 BGRA 直通
+
+两端使用 release，Mac 应用仍放 `~/Projects/uuElite/uuElite Capture Probe.app`。GPUI macOS 必须同时启用 `font-kit`（否则只有布局，没有文字）。
+
+```powershell
+cargo build --locked --release -p windows-present-probe
+./tools/platform/Run-WindowsStream.ps1 -Seconds 660 -Resize
+# 独立故障测试：每千包丢 5 包，启停/重连/4 秒双向丢包模拟
+./tools/platform/Run-WindowsStream.ps1 -Seconds 90 -DropPermille 5 -Faults -Resize
+```
+
+在 Mac 项目目录：
+
+```bash
+cargo build --locked --release -p macos-capture-probe
+bash tools/platform/Bundle-CaptureProbe.sh release
+bash tools/platform/Run-MacStream.sh 650 800
+# 另行验证发端的 stop/start/reconnect：
+bash tools/platform/Run-MacStream.sh 80 800 1
+```
+
+`800` 是包内发送 pacing 的 **MB/s（十进制字节）**，并非 Mbps。平均流量由真实采集帧率决定。脚本创建独立时间戳结果目录，写入每秒指标、每两秒内存与 CPU。先开接收端再开发送端；已有 Mac 应用应先关闭。脚本不自动覆盖结果。`UUELITE_PEER` / `UUELITE_BIND` 可覆盖对端/本地 IPv4，固定视频口 47000、控制口 47001。Windows 防火墙须允许当前 release 程序的这两个 UDP 端口；本次规则已由用户配置。
+
+直接以 `--stream` 启动显示真实 Start / Stop / Reconnect 控制；`UUELITE_AUTOSTART=1` 自动开始，`UUELITE_SECONDS=0` 不自动结束。关闭任一 Windows 窗口会取消并等待网络、GPU、统计线程退出。Mac `UUELITE_ANIMATE=1` 为采集提供动态刺激。测试变量 `UUELITE_TEST_FAULTS=1`、`UUELITE_TEST_RESIZE=1` 仅用于验证，正常运行应关闭。
+
+丢包注入包含重传包；`requested` 是 NACK 请求缺口数，`recovered` 仅表示接收端确认恢复数，`retransmitted` 是发端尝试补发数。界面 NACK gap estimate 是 requested / received 的诊断估计，不能当作精确物理链路原始丢包率。延迟分位数统计最近 4096 个样本；不代表跨机单向或屏幕光子延迟。
