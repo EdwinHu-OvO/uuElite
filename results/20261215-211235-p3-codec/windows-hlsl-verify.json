@@ -1,0 +1,160 @@
+﻿{
+  "schema": 1,
+  "codec": "Block12bppV1",
+  "platform": "windows-d3d12-hlsl",
+  "adapter": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "timestamp_frequency_hz": 1000000000,
+  "golden_vectors": {
+    "blocks": 2080,
+    "pixels": 16640,
+    "mismatched_pixels": 0,
+    "first_diff": null,
+    "psnr_db": 35.12393515713026,
+    "max_channel_error_10bit": 73
+  },
+  "frame_4k": {
+    "width": 3840,
+    "height": 2160,
+    "blocks": 1036800,
+    "compressed_bytes": 12441600,
+    "mismatched_pixels": 0,
+    "first_diff": null,
+    "partial_slice_update_mismatches": 0
+  },
+  "timing_4k_32slices": {
+    "direct_upload_srv_gpu_us": {
+      "n": 200,
+      "min_us": 475.136,
+      "p50_us": 477.184,
+      "p95_us": 479.232,
+      "p99_us": 480.256,
+      "max_us": 481.28
+    },
+    "copy_plus_decode_gpu_us": {
+      "n": 200,
+      "min_us": 770.048,
+      "p50_us": 772.096,
+      "p95_us": 790.528,
+      "p99_us": 792.576,
+      "max_us": 794.624
+    },
+    "pure_shader_default_heap_gpu_us": {
+      "n": 200,
+      "min_us": 304.928,
+      "p50_us": 306.336,
+      "p95_us": 325.6,
+      "p99_us": 326.464,
+      "max_us": 326.784
+    },
+    "pure_shader_single_dispatch_gpu_us": {
+      "n": 200,
+      "min_us": 303.104,
+      "p50_us": 304.128,
+      "p95_us": 306.176,
+      "p99_us": 308.224,
+      "max_us": 312.32
+    },
+    "cpu_memcpy_upload_and_fence_wall_us": {
+      "n": 200,
+      "min_us": 924.5,
+      "p50_us": 960.4,
+      "p95_us": 1469.0,
+      "p99_us": 1562.0,
+      "max_us": 1591.1000000000001
+    }
+  },
+  "quality_4k_quadrants": [
+    {
+      "corpus": "ide_text_ui",
+      "blocks": 259200,
+      "psnr_db": 50.94924790605522,
+      "max_channel_error_10bit": 30,
+      "lossless_pct": 60.9375,
+      "mode_counts": {
+        "ramp16": 236925,
+        "dpcm_lo": 22275,
+        "dpcm_hi": 0,
+        "escape": 0
+      },
+      "dpcm_shift_counts": [
+        0,
+        0,
+        0,
+        22275,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "corpus": "smooth_10bit_gradient",
+      "blocks": 259200,
+      "psnr_db": null,
+      "max_channel_error_10bit": 0,
+      "lossless_pct": 100.0,
+      "mode_counts": {
+        "ramp16": 0,
+        "dpcm_lo": 259200,
+        "dpcm_hi": 0,
+        "escape": 0
+      },
+      "dpcm_shift_counts": [
+        259200,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "corpus": "correlated_game_texture",
+      "blocks": 259200,
+      "psnr_db": 44.44381519007206,
+      "max_channel_error_10bit": 49,
+      "lossless_pct": 0.0,
+      "mode_counts": {
+        "ramp16": 39793,
+        "dpcm_lo": 20574,
+        "dpcm_hi": 198833,
+        "escape": 0
+      },
+      "dpcm_shift_counts": [
+        0,
+        0,
+        1233,
+        19341,
+        146351,
+        52482,
+        0,
+        0
+      ]
+    },
+    {
+      "corpus": "uniform_random_noise",
+      "blocks": 259200,
+      "psnr_db": 30.88114847218844,
+      "max_channel_error_10bit": 81,
+      "lossless_pct": 0.0,
+      "mode_counts": {
+        "ramp16": 0,
+        "dpcm_lo": 0,
+        "dpcm_hi": 4,
+        "escape": 259196
+      },
+      "dpcm_shift_counts": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4
+      ]
+    }
+  ]
+}

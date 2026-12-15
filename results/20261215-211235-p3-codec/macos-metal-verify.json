@@ -1,0 +1,76 @@
+﻿{
+  "schema": 1,
+  "codec": "Block12bppV1",
+  "platform": "macos-metal-compute",
+  "metal_device": "Apple M4",
+  "shared_buffer_slots": 3,
+  "slot_bytes": 12441600,
+  "golden_vectors": {
+    "blocks": 2080,
+    "words": 6240,
+    "packed_buffer_mismatched_words": 0,
+    "packed_buffer_first_diff": null,
+    "bgr10a2_texture_mismatched_words": 0,
+    "bgr10a2_texture_first_diff": null
+  },
+  "frame_4k": {
+    "width": 3840,
+    "height": 2160,
+    "blocks": 1036800,
+    "compressed_bytes": 12441600,
+    "mismatched_words": 0,
+    "first_diff": null
+  },
+  "timing_4k_mixed_4quadrant": {
+    "single_dispatch_gpu_us": {
+      "n": 200,
+      "min_us": 1573.4999906271696,
+      "p50_us": 1581.749995239079,
+      "p95_us": 2201.1250257492065,
+      "p99_us": 3155.9999915771186,
+      "max_us": 3624.8749820515513
+    },
+    "single_dispatch_wall_us": {
+      "n": 200,
+      "min_us": 1831.541,
+      "p50_us": 1892.042,
+      "p95_us": 2583.5,
+      "p99_us": 3581.917,
+      "max_us": 3931.25
+    },
+    "slices_32_gpu_us": {
+      "n": 200,
+      "min_us": 1698.291685897857,
+      "p50_us": 1732.5833323411644,
+      "p95_us": 1750.0832909718156,
+      "p99_us": 1758.2500004209578,
+      "max_us": 3821.1250212043524
+    },
+    "slices_32_wall_us": {
+      "n": 200,
+      "min_us": 1986.042,
+      "p50_us": 2042.1670000000001,
+      "p95_us": 2070.8340000000003,
+      "p99_us": 2161.8340000000003,
+      "max_us": 4070.2079999999996
+    }
+  },
+  "timing_4k_ide_desktop": {
+    "single_dispatch_gpu_us": {
+      "n": 200,
+      "min_us": 1206.4999900758266,
+      "p50_us": 1215.8333556726575,
+      "p95_us": 1221.999991685152,
+      "p99_us": 1224.5000107213855,
+      "max_us": 1228.0833325348794
+    },
+    "slices_32_gpu_us": {
+      "n": 200,
+      "min_us": 1409.6666709519923,
+      "p50_us": 1486.2916432321072,
+      "p95_us": 1533.249975182116,
+      "p99_us": 3507.249988615513,
+      "max_us": 3751.4999858103693
+    }
+  }
+}

@@ -1,0 +1,40 @@
+﻿{
+  "schema": 1,
+  "codec": "Block12bppV1",
+  "platform": "macos-screencapturekit-cvmetaltexturecache",
+  "metal_device": "Apple M4",
+  "requested_format": "l10r",
+  "requested_size": [
+    3840,
+    2160
+  ],
+  "encoded_frames": 122,
+  "failures": 0,
+  "live_parity_checked": true,
+  "live_parity_mismatched_words": 0,
+  "live_strict_decode_errors": 0,
+  "cvmetal_bind_us": {
+    "n": 122,
+    "min_us": 1.667,
+    "p50_us": 21.416999999999998,
+    "p95_us": 55.791999999999994,
+    "p99_us": 1332.834,
+    "max_us": 2180.666
+  },
+  "metal_encode_32slices_gpu_us": {
+    "n": 122,
+    "min_us": 2426.1249927803874,
+    "p50_us": 6153.499998617917,
+    "p95_us": 12374.416692182422,
+    "p99_us": 14073.250000365078,
+    "max_us": 25972.458301112056
+  },
+  "metal_encode_32slices_wall_us": {
+    "n": 122,
+    "min_us": 2909.666,
+    "p50_us": 9842.541,
+    "p95_us": 16483.333,
+    "p99_us": 18579.915999999997,
+    "max_us": 32963.916000000005
+  }
+}

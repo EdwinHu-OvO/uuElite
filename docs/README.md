@@ -13,10 +13,12 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 ## 协议
 
 - [视频传输协议 v1](protocol/video-transport-v1.md)：P0 冻结草案，定义 32 字节公共包头、Hello/HelloAck/Nack 线格式及会话与有界重传语义。
+- [12 bpp 编解码规范 v1](protocol/codec-12bpp-v1.md)：P3 冻结规范，定义 8×1 96-bit（3×`u32` LE）块布局、Ramp16/YCoCg-R DPCM/DirectRgbEscape 模式与跨语言确定性选择规则。
 - [交互协议](protocol/interaction.md)：空白草稿，供后续逐步定义 Windows → macOS 输入控制消息。
 
 ## 过程记录
 
+- [P3 12 bpp 编解码 CPU Oracle 与 Metal/HLSL 实测（2026-12-15）](records/2026-12-15-p3-codec-12bpp.md)：冻结 `Block12bppV1` 规范与零依赖 CPU Oracle，Metal 编码（含 `CVMetalTextureCache` 零拷贝）与 D3D12 HLSL 解码（含 32 Slice 局部更新）均达成 0 bit 差异；4K 合计 GPU 耗时实测 1.52–2.21 ms（超 `<0.5 ms` 初稿估算但远低于 4K144 帧周期）。
 - [P2 热路径瓶颈与呈现停顿修复记录（2026-12-15）](records/2026-12-15-p2-bottleneck-fixes.md)：消除 `Mutex` 优先级反转、144 Hz UI 快照抖动与轮询唤醒，解耦 Win32 消息/2 槽异步 D3D12 呈现并提速 pacing 至 1400 MB/s；Windows 上传延迟 P50 2.536→0.402 ms、P99 9.088→0.571 ms，Mac CPU 68.8%→44.0%。
 - [P2 真实桌面直通链路实测（2026-12-15）](records/2026-12-15-p2-desktop-stream.md)：release 1080p BGRA 57.5 fps、真实雷电拔插自动恢复、丢包恢复、GPUI 字体修复和 10 分 29 秒长稳；P2 通过，严格 60 fps 尚未达到。
 - [P2 低档位直通会话边界（2026-12-15）](records/2026-12-15-p2-session-boundaries.md)：1080p60 原始 BGRA、Hello/心跳与清屏重连、有界跨线程交接、预分配与软件计时约定；已实现。

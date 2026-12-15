@@ -63,3 +63,16 @@ bash tools/platform/Run-MacStream.sh 80 1400 1
 直接以 `--stream` 启动显示真实 Start / Stop / Reconnect 控制；`UUELITE_AUTOSTART=1` 自动开始，`UUELITE_SECONDS=0` 不自动结束。关闭任一 Windows 窗口会取消并等待网络、GPU、统计线程退出。Mac `UUELITE_ANIMATE=1` 为采集提供动态刺激。测试变量 `UUELITE_TEST_FAULTS=1`、`UUELITE_TEST_RESIZE=1` 仅用于验证，正常运行应关闭。
 
 丢包注入包含重传包；`requested` 是 NACK 请求缺口数，`recovered` 仅表示接收端确认恢复数，`retransmitted` 是发端尝试补发数。界面 NACK gap estimate 是 requested / received 的诊断估计，不能当作精确物理链路原始丢包率。延迟分位数统计最近 4096 个样本；不代表跨机单向或屏幕光子延迟。
+
+## P3 12 bpp 编解码验证（Metal / HLSL / CPU Oracle）
+
+两端 release 构建并打包 Mac `.app` 后，从仓库根目录运行一键双端验证（输出归档至新 `results/<timestamp>-p3-codec/`）：
+
+```powershell
+cargo build --locked --release -p windows-present-probe
+./tools/platform/Run-CodecVerify.ps1
+```
+
+也可在单机直接执行：
+- Windows：`./target/release/windows-present-probe.exe --codec-verify`（校验黄金向量 + 4K 全帧 0 bit 差异 + 32 Slice 局部更新 + D3D12 GPU Timestamp 耗时 + 四象限 PSNR）
+- macOS：`./target/release/macos-capture-probe --codec-verify`（校验打包缓冲与 `BGR10A2Unorm` 纹理 0 bit 差异 + Metal GPU Timestamp 耗时），以及 `open -n -W 'uuElite Capture Probe.app' --args --codec-live`（校验真实 ScreenCaptureKit `l10r` → `CVMetalTextureCache` 零拷贝编码 0 bit 差异）
