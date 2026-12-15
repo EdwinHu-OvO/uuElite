@@ -7,7 +7,9 @@ publish = false
 
 [dependencies]
 gpui = "=0.3.0"
-gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"] }
+poc-session = { path = "../poc-session" }
+serde_json = "1"
 
 [lints]
 workspace = true

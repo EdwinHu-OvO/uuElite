@@ -1,6 +1,8 @@
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
+use poc_session::Runtime;
+use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
 struct Control {
@@ -10,6 +12,14 @@ struct Control {
     first_render: bool,
     animate: bool,
     platform_status: String,
+    runtime: Option<Arc<Runtime>>,
+    previous: (Instant, u64, u64, u64),
+    rates: (f64, f64, f64),
+}
+fn milliseconds(value: &serde_json::Value) -> String {
+    value
+        .as_f64()
+        .map_or_else(|| "—".into(), |v| format!("{v:.3}"))
 }
 
 impl Render for Control {
@@ -21,6 +31,21 @@ impl Render for Control {
         if self.animate {
             window.request_animation_frame();
         }
+        let metrics = self.runtime.as_ref().map(|rt| rt.snapshot());
+        if let Some(ref m) = metrics {
+            let elapsed = self.previous.0.elapsed().as_secs_f64();
+            if elapsed >= 1.0 {
+                let frames = m["frames"].as_u64().unwrap_or(0);
+                let bytes = m["bytes"].as_u64().unwrap_or(0);
+                let presented = m["presented"].as_u64().unwrap_or(0);
+                self.rates = (
+                    (frames - self.previous.1) as f64 / elapsed,
+                    (bytes - self.previous.2) as f64 * 8.0 / elapsed / 1e9,
+                    (presented - self.previous.3) as f64 / elapsed,
+                );
+                self.previous = (Instant::now(), frames, bytes, presented);
+            }
+        }
         div()
             .size_full()
             .p_6()
@@ -29,7 +54,11 @@ impl Render for Control {
             .gap_4()
             .bg(rgb(0x10202b))
             .text_color(rgb(0xe4edf4))
-            .child(div().text_2xl().child("uuElite · P1 platform diagnostics"))
+            .child(div().text_2xl().child(if self.runtime.is_some() {
+                "uuElite · 1080p60 desktop stream"
+            } else {
+                "uuElite · P1 platform diagnostics"
+            }))
             .child(format!("Platform: {}  |  GPUI 0.3.0", std::env::consts::OS))
             .child(self.platform_status.clone())
             .child(format!(
@@ -49,9 +78,16 @@ impl Render for Control {
                             .bg(rgb(0x176b58))
                             .rounded_md()
                             .cursor_pointer()
-                            .child("Start diagnostics")
+                            .child(if self.runtime.is_some() {
+                                "Start stream"
+                            } else {
+                                "Start diagnostics"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.running = true;
+                                if let Some(rt) = &this.runtime {
+                                    rt.enabled.store(true, Ordering::Relaxed);
+                                }
                                 this.started = Instant::now();
                                 cx.notify();
                                 println!("diagnostics_started");
@@ -68,28 +104,84 @@ impl Render for Control {
                             .child("Stop")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.running = false;
+                                if let Some(rt) = &this.runtime {
+                                    rt.enabled.store(false, Ordering::Relaxed);
+                                }
                                 cx.notify();
                                 println!("diagnostics_stopped");
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("reconnect")
+                            .px_4()
+                            .py_2()
+                            .bg(rgb(0x304c70))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .child("Reconnect")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(rt) = &this.runtime {
+                                    rt.reconnect.fetch_add(1, Ordering::Relaxed);
+                                    rt.enabled.store(true, Ordering::Relaxed);
+                                }
+                                cx.notify();
                             })),
                     ),
             )
             .child(format!(
                 "Status: {}",
-                if self.running {
+                if let Some(ref m) = metrics {
+                    m["state"].as_str().unwrap_or("Starting")
+                } else if self.running {
                     "Local diagnostics running"
                 } else {
                     "Stopped"
                 }
             ))
             .child(format!(
-                "Diagnostic uptime: {:.1} s",
-                if self.running {
+                "Uptime: {:.1} s",
+                if let Some(ref m) = metrics {
+                    m["elapsed_s"].as_f64().unwrap_or(0.0)
+                } else if self.running {
                     self.started.elapsed().as_secs_f64()
                 } else {
                     0.0
                 }
             ))
-            .child("Video FPS / bitrate / loss / NACK / latency: unavailable until P2")
+            .child(if let Some(ref m) = metrics {
+                format!(
+                    "Frames {:.1}/s · Present {:.1}/s · {:.3} Gbps · expired {}",
+                    self.rates.0, self.rates.2, self.rates.1, m["expired"]
+                )
+            } else {
+                "Video metrics unavailable in standalone diagnostics".into()
+            })
+            .when_some(metrics, |el, m| {
+                el.child(format!(
+                    "NACK {} · missing {} · recovered {} · resent {} · injected {}",
+                    m["nacks"], m["requested"], m["recovered"], m["retransmitted"], m["injected"]
+                ))
+                .child(format!(
+                    "NACK gap estimate {:.4}% (requested / received)",
+                    100.0 * m["requested"].as_f64().unwrap_or(0.0)
+                        / m["packets"].as_f64().unwrap_or(1.0).max(1.0)
+                ))
+                .child(format!(
+                    "Callback → send P99 {} ms",
+                    milliseconds(&m["callback_to_send_ms"]["p99"])
+                ))
+                .child(format!(
+                    "Receive → upload P99 {} ms · Present P99 {} ms",
+                    milliseconds(&m["receive_to_upload_ms"]["p99"]),
+                    milliseconds(&m["present_call_ms"]["p99"])
+                ))
+                .child(format!(
+                    "Errors {} · {}",
+                    m["errors"],
+                    m["last_error"].as_str().unwrap_or("")
+                ))
+            })
             .child("Video presentation uses a separate native window.")
             .when(self.animate, |el| {
                 el.child(
@@ -109,6 +201,12 @@ pub fn run() {
 }
 
 pub fn run_with_status(platform_status: String) {
+    run_app(platform_status, None);
+}
+pub fn run_stream(runtime: Arc<Runtime>, status: String) {
+    run_app(status, Some(runtime));
+}
+fn run_app(platform_status: String, runtime: Option<Arc<Runtime>>) {
     let peer = std::env::var("UUELITE_PEER").unwrap_or_else(|_| {
         if cfg!(target_os = "macos") {
             "169.254.40.73"
@@ -121,7 +219,9 @@ pub fn run_with_status(platform_status: String) {
         .ok()
         .and_then(|v| v.parse::<u64>().ok());
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(760.), px(520.)), cx);
+        let bounds = Bounds::centered(None, size(px(850.), px(680.)), cx);
+        let quit_runtime = runtime.clone();
+        let poll_runtime = runtime.clone();
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -139,12 +239,19 @@ pub fn run_with_status(platform_status: String) {
                     first_render: true,
                     animate: std::env::var_os("UUELITE_ANIMATE").is_some(),
                     platform_status,
+                    runtime,
+                    previous: (Instant::now(), 0, 0, 0),
+                    rates: (0.0, 0.0, 0.0),
                 })
             },
         );
-        cx.on_window_closed(|cx, _| {
+        cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
-                cx.quit();
+                if let Some(ref rt) = quit_runtime {
+                    rt.quit.store(true, Ordering::Relaxed);
+                } else {
+                    cx.quit();
+                }
             }
         })
         .detach();
@@ -160,16 +267,23 @@ pub fn run_with_status(platform_status: String) {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                if smoke_secs.is_some_and(|s| start.elapsed().as_secs() >= s) {
+                if smoke_secs.is_some_and(|s| start.elapsed().as_secs() >= s)
+                    && let Some(rt) = &poll_runtime
+                {
+                    rt.quit.store(true, Ordering::Relaxed);
+                }
+                let quitting = poll_runtime.as_ref().map_or_else(
+                    || smoke_secs.is_some_and(|s| start.elapsed().as_secs() >= s),
+                    |rt| rt.quit.load(Ordering::Relaxed) && rt.workers.load(Ordering::Acquire) == 0,
+                );
+                if quitting {
                     cx.update(|cx| {
                         println!("gpui_smoke_complete");
                         cx.quit();
                     });
                     break;
                 }
-                if view.update(cx, |_, _, cx| cx.notify()).is_err() {
-                    break;
-                }
+                let _ = view.update(cx, |_, _, cx| cx.notify());
             }
         })
         .detach();
