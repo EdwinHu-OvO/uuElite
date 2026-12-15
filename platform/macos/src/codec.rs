@@ -1,4 +1,4 @@
-use apple_cf::cv::{CVMetalTextureCache, CVPixelBuffer};
+use apple_cf::cv::{CVMetalTexture, CVMetalTextureCache, CVPixelBuffer};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -275,6 +275,162 @@ impl MetalCodecEncoder {
         let (gpu_us, wall_us) = self.encode_texture_slices(mtl_tex, dst, width as u32, slices)?;
         drop(cv_tex);
         Ok((bind_us, gpu_us, wall_us))
+    }
+}
+
+/// Reusable shared `MTLBuffer` slot owned by the live 12 bpp encoder pipeline.
+pub struct MetalEncodeSlot(Retained<ProtocolObject<dyn MTLBuffer>>);
+
+// Metal shared buffers are safe to hand off between submit and retire threads when
+// synchronized by command buffer completion.
+unsafe impl Send for MetalEncodeSlot {}
+
+/// In-flight asynchronous Metal 12 bpp encode command buffer and its retained texture/output slot.
+pub struct PendingMetalEncode {
+    cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    _cv_tex: CVMetalTexture,
+    slot: MetalEncodeSlot,
+    frame_bytes: usize,
+}
+
+unsafe impl Send for PendingMetalEncode {}
+
+impl PendingMetalEncode {
+    /// Block until GPU encoding finishes, returning the encoded slice and GPU execution time in ms.
+    pub fn wait_completed(&self) -> Result<(&[u8], f64), String> {
+        self.cmd.waitUntilCompleted();
+        let gpu_ms = (self.cmd.GPUEndTime() - self.cmd.GPUStartTime()) * 1000.0;
+        let bytes = unsafe {
+            let ptr = self.slot.0.contents().as_ptr().cast::<u8>();
+            std::slice::from_raw_parts(ptr, self.frame_bytes)
+        };
+        Ok((bytes, gpu_ms))
+    }
+
+    /// Release the command buffer and `CVMetalTexture`, returning the output slot for reuse.
+    pub fn into_slot(self) -> MetalEncodeSlot {
+        self.slot
+    }
+}
+
+/// Stateful zero-copy Metal 12 bpp live encoder supporting pipelined asynchronous submission.
+pub struct LiveMetalEncoder {
+    encoder: MetalCodecEncoder,
+    width: u32,
+    height: u32,
+    frame_bytes: usize,
+}
+
+// Accessed exclusively inside a Mutex on the ScreenCaptureKit callback queue.
+unsafe impl Send for LiveMetalEncoder {}
+
+impl LiveMetalEncoder {
+    pub fn new(
+        width: u32,
+        height: u32,
+        frame_bytes: usize,
+        slot_count: usize,
+    ) -> Result<(Self, Vec<MetalEncodeSlot>), Box<dyn std::error::Error>> {
+        let encoder = MetalCodecEncoder::new()?;
+        let mut slots = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            slots.push(MetalEncodeSlot(encoder.alloc_shared_buffer(frame_bytes)?));
+        }
+        Ok((
+            Self {
+                encoder,
+                width,
+                height,
+                frame_bytes,
+            },
+            slots,
+        ))
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.encoder.device_name
+    }
+
+    /// Submit a live ScreenCaptureKit `l10r` `CVPixelBuffer` zero-copy to the Metal command queue
+    /// without blocking on GPU completion.
+    pub fn submit_l10r(
+        &self,
+        pixel: &CVPixelBuffer,
+        slot: MetalEncodeSlot,
+    ) -> Result<PendingMetalEncode, (String, MetalEncodeSlot)> {
+        let width = pixel.width();
+        let height = pixel.height();
+        if self.width as usize != width || self.height as usize != height {
+            return Err(("pixel dimensions changed during Metal encode".into(), slot));
+        }
+        let cv_tex = match self.encoder.texture_cache.create_texture_from_image(
+            pixel,
+            MTLPixelFormat::BGR10A2Unorm.0,
+            width,
+            height,
+            0,
+        ) {
+            Ok(tex) => tex,
+            Err(code) => {
+                return Err((
+                    format!("CVMetalTextureCacheCreateTextureFromImage failed: {code}"),
+                    slot,
+                ));
+            }
+        };
+        let raw_mtl = cv_tex.texture();
+        if raw_mtl.is_null() {
+            return Err(("CVMetalTextureGetTexture returned null".into(), slot));
+        }
+        let Some(cmd) = self.encoder.queue.commandBuffer() else {
+            return Err(("Failed to create MTLCommandBuffer".into(), slot));
+        };
+        let Some(enc) = cmd.computeCommandEncoder() else {
+            return Err(("Failed to create MTLComputeCommandEncoder".into(), slot));
+        };
+        // Borrowed +0 pointer valid for the lifetime of `cv_tex` (retained inside PendingMetalEncode).
+        let mtl_tex: &ProtocolObject<dyn MTLTexture> =
+            unsafe { &*(raw_mtl as *const ProtocolObject<dyn MTLTexture>) };
+        enc.setComputePipelineState(&self.encoder.pso_texture);
+        unsafe {
+            enc.setTexture_atIndex(Some(mtl_tex), 0);
+            enc.setBuffer_offset_atIndex(Some(&*slot.0), 0, 0);
+        }
+        let blocks_per_row = self.width / BLOCK_PIXELS as u32;
+        let params = EncodeParams {
+            width: self.width,
+            blocks_per_row,
+            row_start: 0,
+            row_count: self.height,
+            block_base: 0,
+        };
+        unsafe {
+            enc.setBytes_length_atIndex(
+                NonNull::from(&params).cast(),
+                std::mem::size_of::<EncodeParams>(),
+                1,
+            );
+        }
+        enc.dispatchThreads_threadsPerThreadgroup(
+            MTLSize {
+                width: blocks_per_row as usize,
+                height: self.height as usize,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            },
+        );
+        enc.endEncoding();
+        cmd.commit();
+        Ok(PendingMetalEncode {
+            cmd,
+            _cv_tex: cv_tex,
+            slot,
+            frame_bytes: self.frame_bytes,
+        })
     }
 }
 

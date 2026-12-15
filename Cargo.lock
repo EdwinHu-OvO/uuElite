@@ -2599,6 +2599,7 @@ dependencies = [
  "serde_json",
  "socket2 0.5.10",
  "stream-codec",
+ "stream-protocol",
 ]
 
 [[package]]
@@ -3443,6 +3444,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "serde_json",
+ "stream-codec",
  "stream-core",
  "stream-protocol",
 ]
@@ -5533,6 +5535,7 @@ dependencies = [
  "serde_json",
  "socket2 0.5.10",
  "stream-codec",
+ "stream-protocol",
  "windows 0.62.2",
  "windows-sys 0.52.0",
 ]

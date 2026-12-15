@@ -18,6 +18,116 @@ use windows::{
 
 const HLSL_SOURCE: &str = include_str!("shaders/codec_12bpp_v1.hlsl");
 
+pub(crate) unsafe fn create_decode_pipeline(
+    device: &ID3D12Device,
+) -> Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    unsafe {
+        let mut shader_blob: Option<ID3DBlob> = None;
+        let mut err_blob: Option<ID3DBlob> = None;
+        let compile_res = D3DCompile(
+            HLSL_SOURCE.as_ptr().cast(),
+            HLSL_SOURCE.len(),
+            s!("codec_12bpp_v1.hlsl"),
+            None,
+            None,
+            s!("cs_decode_12bpp_v1"),
+            s!("cs_5_1"),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut shader_blob,
+            Some(&mut err_blob),
+        );
+        if let Err(err) = compile_res {
+            if let Some(eb) = err_blob {
+                let msg = std::slice::from_raw_parts(
+                    eb.GetBufferPointer().cast::<u8>(),
+                    eb.GetBufferSize(),
+                );
+                eprintln!("HLSL compile error: {}", String::from_utf8_lossy(msg));
+            }
+            return Err(err);
+        }
+        let shader_blob = shader_blob.unwrap();
+
+        let uav_range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: 5,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &uav_range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut rs_blob: Option<ID3DBlob> = None;
+        let mut rs_err: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(
+            &rs_desc,
+            D3D_ROOT_SIGNATURE_VERSION_1,
+            &mut rs_blob,
+            Some(&mut rs_err),
+        )?;
+        let rs_blob = rs_blob.unwrap();
+        let root_sig: ID3D12RootSignature = device.CreateRootSignature(
+            0,
+            std::slice::from_raw_parts(
+                rs_blob.GetBufferPointer().cast::<u8>(),
+                rs_blob.GetBufferSize(),
+            ),
+        )?;
+
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(Some(root_sig.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: shader_blob.GetBufferPointer(),
+                BytecodeLength: shader_blob.GetBufferSize(),
+            },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = device.CreateComputePipelineState(&pso_desc)?;
+        let mut pso_desc = pso_desc;
+        ManuallyDrop::drop(&mut pso_desc.pRootSignature);
+        Ok((root_sig, pso))
+    }
+}
+
 struct ComputeDevice {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,

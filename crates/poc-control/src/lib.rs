@@ -63,10 +63,13 @@ impl Render for Control {
             .gap_4()
             .bg(rgb(0x10202b))
             .text_color(rgb(0xe4edf4))
-            .child(div().text_2xl().child(if self.runtime.is_some() {
-                "uuElite · 1080p60 desktop stream"
+            .child(div().text_2xl().child(if let Some(ref m) = metrics {
+                format!(
+                    "uuElite · {} desktop stream",
+                    m["profile"].as_str().unwrap_or("live")
+                )
             } else {
-                "uuElite · P1 platform diagnostics"
+                "uuElite · P1 platform diagnostics".into()
             }))
             .child(format!("Platform: {}  |  GPUI 0.3.0", std::env::consts::OS))
             .child(self.platform_status.clone())
@@ -183,18 +186,27 @@ impl Render for Control {
                         / m["packets"].as_f64().unwrap_or(1.0).max(1.0)
                 ))
                 .child(format!(
-                    "Callback → send P99 {} ms",
-                    milliseconds(&m["callback_to_send_ms"]["p99"])
+                    "Callback → send P99 {} ms · GPU encode P99 {} ms",
+                    milliseconds(&m["callback_to_send_ms"]["p99"]),
+                    milliseconds(&m["gpu_encode_ms"]["p99"])
                 ))
                 .child(format!(
-                    "Receive → upload P99 {} ms · Present P99 {} ms",
+                    "Receive → upload P99 {} ms · GPU decode P99 {} ms · Present P99 {} ms",
                     milliseconds(&m["receive_to_upload_ms"]["p99"]),
+                    milliseconds(&m["gpu_decode_ms"]["p99"]),
                     milliseconds(&m["present_call_ms"]["p99"])
                 ))
                 .child(format!(
                     "Errors {} · {}",
                     m["errors"],
                     m["last_error"].as_str().unwrap_or("")
+                ))
+                .child(format!(
+                    "Log: {}",
+                    match m["log_path"].as_str() {
+                        Some(p) if !p.is_empty() => p,
+                        _ => "disabled (UUELITE_LOG_DIR=off)",
+                    }
                 ))
             })
             .child("Video presentation uses a separate native window.")

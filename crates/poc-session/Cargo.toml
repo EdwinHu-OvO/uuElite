@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+stream-codec = { path = "../stream-codec" }
 stream-core = { path = "../stream-core" }
 stream-protocol = { path = "../stream-protocol" }
 serde_json = "1"

@@ -1,4 +1,4 @@
-use poc_session::Runtime;
+use poc_session::{Runtime, StreamProfile};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
@@ -9,6 +9,8 @@ use std::{
     ptr,
     time::{Duration, Instant},
 };
+use stream_codec::BLOCK_PIXELS;
+use stream_protocol::CodecMode;
 use windows::{
     core::{w, Interface, Result, BOOL, HRESULT},
     Win32::{
@@ -140,6 +142,7 @@ impl Drop for Gpu {
 struct Upload {
     resource: ID3D12Resource,
     mapped: *mut u8,
+    size_bytes: usize,
     pitch: usize,
     width: u32,
     height: u32,
@@ -154,6 +157,17 @@ impl Upload {
             ));
         }
         let pitch = (width as usize * 4).div_ceil(256) * 256;
+        let size_bytes = pitch * height as usize;
+        unsafe { Self::new_sized(device, size_bytes, pitch, width, height) }
+    }
+
+    unsafe fn new_sized(
+        device: &ID3D12Device,
+        size_bytes: usize,
+        pitch: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
         let mut resource: Option<ID3D12Resource> = None;
         unsafe {
             device.CreateCommittedResource(
@@ -164,7 +178,7 @@ impl Upload {
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: (pitch * height as usize) as u64,
+                    Width: (size_bytes as u64).max(256),
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
@@ -189,6 +203,7 @@ impl Upload {
             Ok(Self {
                 resource,
                 mapped: mapped.cast(),
+                size_bytes,
                 pitch,
                 width,
                 height,
@@ -225,13 +240,36 @@ struct FrameSlot {
     allocator: ID3D12CommandAllocator,
     upload: Upload,
     fence_value: u64,
+    has_decode_ts: bool,
 }
 
-/// Pipelined D3D12/DXGI presenter for P2 live streaming.
+struct DecodePipeline {
+    root_sig: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    uav_heap: ID3D12DescriptorHeap,
+    decode_tex: ID3D12Resource,
+    query_heap: ID3D12QueryHeap,
+    query_readback: ID3D12Resource,
+    query_mapped: *const u64,
+    timestamp_freq_ms: f64,
+}
+
+impl Drop for DecodePipeline {
+    fn drop(&mut self) {
+        unsafe {
+            self.query_readback
+                .Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
+    }
+}
+
+/// Pipelined D3D12/DXGI presenter supporting both P2 RawPassthrough (BGRA8) and
+/// P4 Block12bppV1 (HLSL compute decode -> R10G10B10A2_UNORM + GPU timestamp queries).
 /// `swap` is declared before GPU resources so after `Drop::drop` drains the queue via
-/// `wait_idle()`, fields drop in order: SwapChain -> upload/allocators -> command list -> device.
+/// `wait_idle()`, fields drop in order: SwapChain -> decode -> slots -> list -> device.
 struct StreamGpu {
     swap: IDXGISwapChain3,
+    decode: Option<DecodePipeline>,
     slots: [FrameSlot; 2],
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
@@ -241,10 +279,21 @@ struct StreamGpu {
     value: u64,
     tearing_supported: bool,
     adapter_name: String,
+    codec: CodecMode,
+    width: u32,
+    height: u32,
 }
 
 impl StreamGpu {
-    unsafe fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+    unsafe fn new(hwnd: HWND, profile: &StreamProfile) -> Result<Self> {
+        let width = u32::from(profile.width);
+        let height = u32::from(profile.height);
+        let is_12bpp = profile.codec == CodecMode::Block12bppV1;
+        let swap_format = if is_12bpp {
+            DXGI_FORMAT_R10G10B10A2_UNORM
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        };
         unsafe {
             let factory: IDXGIFactory5 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let mut tearing = BOOL(0);
@@ -290,7 +339,7 @@ impl StreamGpu {
                     &DXGI_SWAP_CHAIN_DESC1 {
                         Width: width,
                         Height: height,
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        Format: swap_format,
                         SampleDesc: DXGI_SAMPLE_DESC {
                             Count: 1,
                             Quality: 0,
@@ -306,18 +355,136 @@ impl StreamGpu {
                 )?
                 .cast()?;
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
+
+            let (upload0, upload1, decode) = if is_12bpp {
+                let u0 = Upload::new_sized(&device, profile.frame_bytes, 0, width, height)?;
+                let u1 = Upload::new_sized(&device, profile.frame_bytes, 0, width, height)?;
+                let (root_sig, pso) = super::codec::create_decode_pipeline(&device)?;
+                let uav_heap: ID3D12DescriptorHeap =
+                    device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })?;
+                let mut decode_tex: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(width),
+                        Height: height,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut decode_tex,
+                )?;
+                let decode_tex = decode_tex.unwrap();
+                let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_UAV {
+                            MipSlice: 0,
+                            PlaneSlice: 0,
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(
+                    &decode_tex,
+                    None,
+                    Some(&uav_desc),
+                    uav_heap.GetCPUDescriptorHandleForHeapStart(),
+                );
+                let mut query_heap: Option<ID3D12QueryHeap> = None;
+                device.CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 4,
+                        NodeMask: 0,
+                    },
+                    &mut query_heap,
+                )?;
+                let query_heap = query_heap.unwrap();
+                let mut query_readback: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_READBACK,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 256,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut query_readback,
+                )?;
+                let query_readback = query_readback.unwrap();
+                let mut qptr: *mut c_void = ptr::null_mut();
+                query_readback.Map(0, None, Some(&mut qptr))?;
+                let freq = queue.GetTimestampFrequency()?;
+                (
+                    u0,
+                    u1,
+                    Some(DecodePipeline {
+                        root_sig,
+                        pso,
+                        uav_heap,
+                        decode_tex,
+                        query_heap,
+                        query_readback,
+                        query_mapped: qptr.cast::<u64>(),
+                        timestamp_freq_ms: freq as f64 / 1000.0,
+                    }),
+                )
+            } else {
+                (
+                    Upload::new(&device, width, height)?,
+                    Upload::new(&device, width, height)?,
+                    None,
+                )
+            };
+
             let slot0 = FrameSlot {
                 allocator: alloc0,
-                upload: Upload::new(&device, width, height)?,
+                upload: upload0,
                 fence_value: 0,
+                has_decode_ts: false,
             };
             let slot1 = FrameSlot {
                 allocator: alloc1,
-                upload: Upload::new(&device, width, height)?,
+                upload: upload1,
                 fence_value: 0,
+                has_decode_ts: false,
             };
             Ok(Self {
                 swap,
+                decode,
                 slots: [slot0, slot1],
                 list,
                 fence,
@@ -327,6 +494,9 @@ impl StreamGpu {
                 value: 0,
                 tearing_supported,
                 adapter_name,
+                codec: profile.codec,
+                width,
+                height,
             })
         }
     }
@@ -346,9 +516,22 @@ impl StreamGpu {
         Ok(())
     }
 
-    unsafe fn wait_slot(&self, idx: usize) -> Result<()> {
+    /// Wait for slot `idx` to retire; if it carried a 12 bpp GPU decode timestamp, return ms.
+    unsafe fn wait_slot(&mut self, idx: usize) -> Result<Option<f64>> {
         let target = self.slots[idx].fence_value;
-        unsafe { self.wait_value(target) }
+        unsafe { self.wait_value(target)? };
+        let gpu_ms = if self.slots[idx].has_decode_ts {
+            self.slots[idx].has_decode_ts = false;
+            self.decode.as_ref().map(|dp| {
+                let ts = unsafe { std::slice::from_raw_parts(dp.query_mapped, 4) };
+                let t0 = ts[idx * 2];
+                let t1 = ts[idx * 2 + 1];
+                t1.saturating_sub(t0) as f64 / dp.timestamp_freq_ms
+            })
+        } else {
+            None
+        };
+        Ok(gpu_ms)
     }
 
     unsafe fn signal(&mut self) -> Result<u64> {
@@ -367,50 +550,114 @@ impl StreamGpu {
     unsafe fn submit_and_present(
         &mut self,
         idx: usize,
-        width: u32,
-        height: u32,
+        record_decode_ts: bool,
     ) -> Result<(Instant, Instant)> {
         unsafe {
             let back: ID3D12Resource = self.swap.GetBuffer(idx as u32)?;
             let slot = &self.slots[idx];
             slot.allocator.Reset()?;
             self.list.Reset(&slot.allocator, None)?;
-            transition(
-                &self.list,
-                &back,
-                D3D12_RESOURCE_STATE_PRESENT,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            );
-            let mut dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: ManuallyDrop::new(Some(back.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                ..Default::default()
-            };
-            let mut src = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: ManuallyDrop::new(Some(slot.upload.resource.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            Width: width,
-                            Height: height,
-                            Depth: 1,
-                            RowPitch: slot.upload.pitch as u32,
+
+            if let Some(ref dp) = self.decode {
+                let blocks_per_row = self.width / BLOCK_PIXELS as u32;
+                let constants = [self.width, blocks_per_row, 0u32, self.height, 0u32];
+                let q0 = (idx * 2) as u32;
+                let q1 = q0 + 1;
+                if record_decode_ts {
+                    self.list
+                        .EndQuery(&dp.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, q0);
+                }
+                self.list.SetComputeRootSignature(&dp.root_sig);
+                self.list.SetPipelineState(&dp.pso);
+                self.list.SetDescriptorHeaps(&[Some(dp.uav_heap.clone())]);
+                self.list
+                    .SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                self.list.SetComputeRootShaderResourceView(
+                    1,
+                    slot.upload.resource.GetGPUVirtualAddress(),
+                );
+                self.list.SetComputeRootDescriptorTable(
+                    2,
+                    dp.uav_heap.GetGPUDescriptorHandleForHeapStart(),
+                );
+                self.list
+                    .Dispatch(blocks_per_row.div_ceil(32), self.height.div_ceil(4), 1);
+                if record_decode_ts {
+                    self.list
+                        .EndQuery(&dp.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, q1);
+                    self.list.ResolveQueryData(
+                        &dp.query_heap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        q0,
+                        2,
+                        &dp.query_readback,
+                        (idx * 16) as u64,
+                    );
+                }
+                transition(
+                    &self.list,
+                    &dp.decode_tex,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                );
+                transition(
+                    &self.list,
+                    &back,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                self.list.CopyResource(&back, &dp.decode_tex);
+                transition(
+                    &self.list,
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                );
+                transition(
+                    &self.list,
+                    &dp.decode_tex,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+            } else {
+                transition(
+                    &self.list,
+                    &back,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                let mut dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(back.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    ..Default::default()
+                };
+                let mut src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(slot.upload.resource.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                Width: self.width,
+                                Height: self.height,
+                                Depth: 1,
+                                RowPitch: slot.upload.pitch as u32,
+                            },
                         },
                     },
-                },
-            };
-            self.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-            ManuallyDrop::drop(&mut dst.pResource);
-            ManuallyDrop::drop(&mut src.pResource);
-            transition(
-                &self.list,
-                &back,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_PRESENT,
-            );
+                };
+                self.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                ManuallyDrop::drop(&mut dst.pResource);
+                ManuallyDrop::drop(&mut src.pResource);
+                transition(
+                    &self.list,
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                );
+            }
+
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             let submitted = Instant::now();
@@ -426,6 +673,7 @@ impl StreamGpu {
             let presented = Instant::now();
             let fence_value = self.signal()?;
             self.slots[idx].fence_value = fence_value;
+            self.slots[idx].has_decode_ts = record_decode_ts && self.decode.is_some();
             Ok((submitted, presented))
         }
     }
@@ -576,10 +824,8 @@ unsafe fn render_stream_frames(
     resizes: &Arc<AtomicU32>,
 ) -> Result<()> {
     unsafe {
-        let width = poc_session::WIDTH as u32;
-        let height = poc_session::HEIGHT as u32;
-        let row_bytes = width as usize * 4;
-        let mut gpu = StreamGpu::new(hwnd, width, height)?;
+        let mut current_profile = rt.active_profile();
+        let mut gpu = StreamGpu::new(hwnd, &current_profile)?;
         let mut frame = 0u64;
         let mut displayed_session = 0u32;
         let mut blank = false;
@@ -597,21 +843,34 @@ unsafe fn render_stream_frames(
                 0
             };
             if !connected || sid != displayed_session {
+                if connected {
+                    let negotiated = rt.active_profile();
+                    if negotiated.codec != current_profile.codec
+                        || negotiated.width != current_profile.width
+                        || negotiated.height != current_profile.height
+                    {
+                        gpu.wait_idle()?;
+                        drop(gpu);
+                        current_profile = negotiated;
+                        gpu = StreamGpu::new(hwnd, &current_profile)?;
+                        blank = false;
+                    }
+                }
                 if blank && displayed_session == sid {
                     rt.wait_wakeup(Duration::from_millis(5));
                     continue;
                 }
                 let idx = gpu.swap.GetCurrentBackBufferIndex() as usize;
-                gpu.wait_slot(idx)?;
+                if let Some(gpu_ms) = gpu.wait_slot(idx)? {
+                    rt.record_gpu_decode_ms(gpu_ms);
+                }
                 {
                     let slot = &gpu.slots[idx];
-                    std::slice::from_raw_parts_mut(
-                        slot.upload.mapped,
-                        slot.upload.pitch * height as usize,
-                    )
-                    .fill(0);
+                    // Zero-fill is black for both BGRA8 and Block12bppV1 (mode=0, C0=C1=black).
+                    std::slice::from_raw_parts_mut(slot.upload.mapped, slot.upload.size_bytes)
+                        .fill(0);
                 }
-                gpu.submit_and_present(idx, width, height)?;
+                gpu.submit_and_present(idx, false)?;
                 blank = true;
                 displayed_session = sid;
                 rt.cleared.fetch_add(1, Ordering::Relaxed);
@@ -627,31 +886,36 @@ unsafe fn render_stream_frames(
             if !connected_now
                 || f.session != sid_now
                 || sid_now != displayed_session
-                || f.bytes.len() != poc_session::FRAME_BYTES
+                || f.bytes.len() != current_profile.frame_bytes
             {
                 rt.recycle(f.bytes);
                 continue;
             }
             let idx = gpu.swap.GetCurrentBackBufferIndex() as usize;
-            gpu.wait_slot(idx)?;
+            if let Some(gpu_ms) = gpu.wait_slot(idx)? {
+                rt.record_gpu_decode_ms(gpu_ms);
+            }
             {
                 let slot = &gpu.slots[idx];
-                let dest = std::slice::from_raw_parts_mut(
-                    slot.upload.mapped,
-                    slot.upload.pitch * height as usize,
-                );
-                if slot.upload.pitch == row_bytes {
-                    dest[..poc_session::FRAME_BYTES].copy_from_slice(&f.bytes);
+                let dest =
+                    std::slice::from_raw_parts_mut(slot.upload.mapped, slot.upload.size_bytes);
+                if gpu.codec == CodecMode::Block12bppV1 {
+                    dest[..current_profile.frame_bytes].copy_from_slice(&f.bytes);
                 } else {
-                    for y in 0..height as usize {
-                        dest[y * slot.upload.pitch..y * slot.upload.pitch + row_bytes]
-                            .copy_from_slice(&f.bytes[y * row_bytes..(y + 1) * row_bytes]);
+                    let row_bytes = gpu.width as usize * 4;
+                    if slot.upload.pitch == row_bytes {
+                        dest[..current_profile.frame_bytes].copy_from_slice(&f.bytes);
+                    } else {
+                        for y in 0..gpu.height as usize {
+                            dest[y * slot.upload.pitch..y * slot.upload.pitch + row_bytes]
+                                .copy_from_slice(&f.bytes[y * row_bytes..(y + 1) * row_bytes]);
+                        }
                     }
                 }
             }
             let receive_at = f.at;
             rt.recycle(f.bytes);
-            let (submitted, presented) = gpu.submit_and_present(idx, width, height)?;
+            let (submitted, presented) = gpu.submit_and_present(idx, true)?;
             rt.record_present(receive_at, submitted, presented);
             blank = false;
             frame += 1;
@@ -663,6 +927,7 @@ unsafe fn render_stream_frames(
                 "render_exit": true,
                 "tearing": gpu.tearing_supported,
                 "adapter": gpu.adapter_name,
+                "profile": current_profile.name,
                 "resizes": resizes.load(Ordering::Relaxed),
                 "frames": frame,
             })
