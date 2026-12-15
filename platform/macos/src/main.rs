@@ -1,10 +1,14 @@
 #[cfg(target_os = "macos")]
 mod capture;
+#[cfg(target_os = "macos")]
+mod streaming;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     {
-        if std::env::args().len() == 1 {
+        if std::env::args().any(|a| a == "--stream") {
+            streaming::run()?;
+        } else if std::env::args().len() == 1 {
             // Finder launches are visible and persistent; argument-driven probes remain headless.
             let granted = capture::screen_access();
             poc_control::run_with_status(format!(

@@ -26,6 +26,9 @@ extern "C" {
 pub fn screen_access() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() }
 }
+pub fn main_display() -> u32 {
+    unsafe { CGMainDisplayID() }
+}
 #[repr(C)]
 struct Timebase {
     numer: u32,
