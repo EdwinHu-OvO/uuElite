@@ -41,13 +41,15 @@ def main():
         mem = {"kind": "RSS" if mac else "Private bytes", "min_MiB": min(v for _, v in points),
                "max_MiB": max(v for _, v in points), "first_MiB": points[0][1],
                "last_MiB": points[-1][1], "slope_MiB_per_minute": slope * 60}
-    latencies = {k: last[k] for k in ("capture_copy_ms", "callback_to_send_ms", "receive_to_upload_ms", "present_call_ms") if k in last}
-    result = {"directory": str(args.directory), "interval_s": [first["elapsed_s"], last["elapsed_s"]],
+    latencies = {k: last[k] for k in ("capture_copy_ms", "callback_to_send_ms", "gpu_encode_ms", "receive_to_upload_ms", "gpu_decode_ms", "present_call_ms") if k in last and last[k] is not None}
+    result = {"directory": str(args.directory), "profile": last.get("profile"),
+              "interval_s": [first["elapsed_s"], last["elapsed_s"]],
               "duration_s": elapsed, "delta": delta, "frame_fps": delta["frames"] / elapsed,
               "present_fps": delta["presented"] / elapsed, "wire_payload_Gbps": delta["bytes"] * 8 / elapsed / 1e9,
               "nack_recovery_ratio": delta["recovered"] / delta["requested"] if delta["requested"] else None,
               "memory": mem, "latency_last_4096": latencies,
-              "states": sorted(set(s["state"] for s in samples))}
+              "states": sorted(set(s["state"] for s in samples)),
+              "last_error": last.get("last_error", "")}
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 

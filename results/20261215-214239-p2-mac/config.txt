@@ -1,0 +1,1 @@
+seconds=30 pacing_MBps=2150 faults=0 profile=4k144-12bpp

@@ -76,3 +76,34 @@ cargo build --locked --release -p windows-present-probe
 也可在单机直接执行：
 - Windows：`./target/release/windows-present-probe.exe --codec-verify`（校验黄金向量 + 4K 全帧 0 bit 差异 + 32 Slice 局部更新 + D3D12 GPU Timestamp 耗时 + 四象限 PSNR）
 - macOS：`./target/release/macos-capture-probe --codec-verify`（校验打包缓冲与 `BGR10A2Unorm` 纹理 0 bit 差异 + Metal GPU Timestamp 耗时），以及 `open -n -W 'uuElite Capture Probe.app' --args --codec-live`（校验真实 ScreenCaptureKit `l10r` → `CVMetalTextureCache` 零拷贝编码 0 bit 差异）
+
+## P4 4K144 12 bpp 实时串流与日常日志累计
+
+发送端默认档位已切换为 `4k144-12bpp`（默认 pacing `2050 MB/s`），支持通过 `UUELITE_PROFILE` 切换全部 6 档：`1080p60-raw`、`1080p60-12bpp`、`1440p120-12bpp`、`4k60-12bpp`、`4k120-12bpp`、`4k144-12bpp`。接收端在握手阶段根据 `Hello` 自动协商档位并重建原生 D3D12/DXGI 管线（`RawPassthrough` 使用 `BGRA8`，`Block12bppV1` 使用 `R10G10B10A2_UNORM` + HLSL Compute 解码）。
+
+日常手动启动 PoC（自动写持久化 JSONL 日志，并在控制面底部显示当前日志路径）：
+
+```powershell
+# Windows 接收端（日志默认写入 %LOCALAPPDATA%\uuElite\logs\uuelite-windows-*.jsonl）
+.\target\release\windows-present-probe.exe --stream
+```
+
+```bash
+# macOS 发送端（日志默认写入 ~/Library/Logs/uuElite/uuelite-macos-*.jsonl）
+open -n 'uuElite Capture Probe.app' --args --stream
+# 如需切换档位或指定日志目录：
+open -n 'uuElite Capture Probe.app' --env UUELITE_PROFILE=4k120-12bpp --env UUELITE_LOG_DIR="$HOME/uuElite-logs" --args --stream
+```
+
+- 环境变量 `UUELITE_LOG_DIR` 可覆盖日志目录；设为 `off` / `0` 时关闭文件落盘（自动化脚本 `Run-WindowsStream.ps1` / `Run-MacStream.sh` 默认传 `off`，避免与 `results/` 重复归档）。
+- 汇总多份日常会话日志（只读 stdout 输出，不修改原日志）：
+
+```powershell
+python tools/platform/summarize_logs.py "$env:LOCALAPPDATA\uuElite\logs"
+```
+
+macOS 自动化脚本第 4 参数支持指定档位（默认 `4k144-12bpp`、pacing `2050`）：
+
+```bash
+bash tools/platform/Run-MacStream.sh 60 2050 0 4k144-12bpp
+```

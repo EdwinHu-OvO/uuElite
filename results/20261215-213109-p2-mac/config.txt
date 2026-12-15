@@ -1,0 +1,1 @@
+seconds=30 pacing_MBps=1400 faults=0 profile=1080p60-12bpp

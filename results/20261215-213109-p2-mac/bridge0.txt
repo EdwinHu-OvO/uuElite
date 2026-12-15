@@ -1,0 +1,19 @@
+bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 16000
+	options=63<RXCSUM,TXCSUM,TSO4,TSO6>
+	ether 36:8b:18:92:5e:40
+	inet 169.254.161.184 netmask 0xffff0000 broadcast 169.254.255.255
+	inet6 fe80::ec:337d:3176:8c36%bridge0 prefixlen 64 secured scopeid 0xc 
+	Configuration:
+		id 0:0:0:0:0:0 priority 0 hellotime 0 fwddelay 0
+		maxage 0 holdcnt 0 proto stp maxaddr 256 timeout 1200
+		root id 0:0:0:0:0:0 priority 0 ifcost 0 port 0
+		ipfilter disabled flags 0x0
+	member: en1 flags=3<LEARNING,DISCOVER>
+	        ifmaxaddr 0 port 8 priority 0 path cost 0
+	member: en2 flags=3<LEARNING,DISCOVER>
+	        ifmaxaddr 0 port 9 priority 0 path cost 0
+	Address cache:
+		12:74:41:41:39:58 Vlan1 en1 1180 flags=0<>
+	nd6 options=201<PERFORMNUD,DAD>
+	media: autoselect
+	status: active

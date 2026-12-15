@@ -18,6 +18,7 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 
 ## 过程记录
 
+- [P4 4K144 12 bpp 接入与 PoC 最终验收报告（2026-12-15）](records/2026-12-15-poc-acceptance.md)：接入 `Block12bppV1` 与 6 档位动态协商、macOS 3 槽异步 Metal 流水线及日常持久化 JSONL 日志；完成 1080p60→4K144 阶梯调优、4K144 0.5% 丢包+故障演练（99.40% 恢复）及 30 分钟连续 4K144 烤机（143.34 fps / 14.30 Gbps / 2.04 亿包 0 过期 0 错 / 内存平稳）。
 - [P3 12 bpp 编解码 CPU Oracle 与 Metal/HLSL 实测（2026-12-15）](records/2026-12-15-p3-codec-12bpp.md)：冻结 `Block12bppV1` 规范与零依赖 CPU Oracle，Metal 编码（含 `CVMetalTextureCache` 零拷贝）与 D3D12 HLSL 解码（含 32 Slice 局部更新）均达成 0 bit 差异；4K 合计 GPU 耗时实测 1.52–2.21 ms（超 `<0.5 ms` 初稿估算但远低于 4K144 帧周期）。
 - [P2 热路径瓶颈与呈现停顿修复记录（2026-12-15）](records/2026-12-15-p2-bottleneck-fixes.md)：消除 `Mutex` 优先级反转、144 Hz UI 快照抖动与轮询唤醒，解耦 Win32 消息/2 槽异步 D3D12 呈现并提速 pacing 至 1400 MB/s；Windows 上传延迟 P50 2.536→0.402 ms、P99 9.088→0.571 ms，Mac CPU 68.8%→44.0%。
 - [P2 真实桌面直通链路实测（2026-12-15）](records/2026-12-15-p2-desktop-stream.md)：release 1080p BGRA 57.5 fps、真实雷电拔插自动恢复、丢包恢复、GPUI 字体修复和 10 分 29 秒长稳；P2 通过，严格 60 fps 尚未达到。
