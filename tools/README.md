@@ -5,5 +5,6 @@
 ## 工具域
 
 - [network](network/README.md)：Thunderbolt / USB4 网桥和网络链路验证。
+- [platform](platform/README.md)：P1 macOS ScreenCaptureKit、Windows D3D12/DXGI 与 GPUI 探针构建、打包和实测。
 
 脚本生成的可留存测量数据写入仓库根目录 `results/`；仅用于自检的临时数据写入系统临时目录。移动脚本时使用脚本所在路径推导仓库根目录，避免输出位置随工作目录变化。

@@ -13,4 +13,3 @@ poc-control = { path = "../../crates/poc-control" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
-
