@@ -1,3 +1,5 @@
+use poc_session::Runtime;
+use std::sync::{atomic::Ordering, Arc};
 use std::{
     ffi::c_void,
     mem::{size_of, ManuallyDrop},
@@ -189,12 +191,15 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Err("Duration must be 3..120 seconds".into());
     }
     unsafe {
-        probe(secs)?;
+        probe(secs, None)?;
     }
     Ok(())
 }
 
-unsafe fn probe(secs: u64) -> Result<()> {
+pub fn stream(runtime: Arc<Runtime>) -> Result<()> {
+    unsafe { probe(u64::MAX, Some(runtime)) }
+}
+unsafe fn probe(secs: u64, runtime: Option<Arc<Runtime>>) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
@@ -221,6 +226,9 @@ unsafe fn probe(secs: u64) -> Result<()> {
             Some(instance.into()),
             None,
         )?;
+        // A console-free launcher may pass SW_HIDE in STARTUPINFO. Explicitly show
+        // the independent video window after creation.
+        let _ = ShowWindow(hwnd, SW_SHOW);
         let factory: IDXGIFactory5 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
         let mut tearing = BOOL(0);
         let tearing_supported = factory
@@ -269,6 +277,10 @@ unsafe fn probe(secs: u64) -> Result<()> {
         GetClientRect(hwnd, &mut rect)?;
         let mut width = rect.right as u32;
         let mut height = rect.bottom as u32;
+        if runtime.is_some() {
+            width = poc_session::WIDTH as u32;
+            height = poc_session::HEIGHT as u32;
+        }
         let swap: IDXGISwapChain3 = factory
             .CreateSwapChainForHwnd(
                 &gpu.queue,
@@ -302,6 +314,8 @@ unsafe fn probe(secs: u64) -> Result<()> {
         let mut rows = Vec::with_capacity(18000);
         let mut occluded = 0u64;
         let mut quit = false;
+        let mut displayed_session = 0u32;
+        let mut blank = false;
         while start.elapsed().as_secs() < secs {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -312,14 +326,25 @@ unsafe fn probe(secs: u64) -> Result<()> {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if quit {
+            if quit
+                || runtime
+                    .as_ref()
+                    .is_some_and(|rt| rt.quit.load(Ordering::Relaxed))
+            {
                 break;
             }
             let elapsed = start.elapsed().as_secs_f64();
-            if resize_stage == 0 && elapsed > secs as f64 / 3.0 {
+            let resize_seconds = if runtime.is_some()
+                && std::env::var("UUELITE_TEST_RESIZE").is_ok_and(|v| v == "1")
+            {
+                15.0
+            } else {
+                secs as f64
+            };
+            if resize_stage == 0 && elapsed > resize_seconds / 3.0 {
                 SetWindowPos(hwnd, None, 0, 0, 960, 600, SWP_NOMOVE | SWP_NOZORDER)?;
                 resize_stage = 1;
-            } else if resize_stage == 1 && elapsed > secs as f64 * 2.0 / 3.0 {
+            } else if resize_stage == 1 && elapsed > resize_seconds * 2.0 / 3.0 {
                 SetWindowPos(hwnd, None, 0, 0, 1280, 720, SWP_NOMOVE | SWP_NOZORDER)?;
                 resize_stage = 2;
             }
@@ -328,7 +353,7 @@ unsafe fn probe(secs: u64) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
-            if (width, height) != (rect.right as u32, rect.bottom as u32) {
+            if runtime.is_none() && (width, height) != (rect.right as u32, rect.bottom as u32) {
                 gpu.wait()?;
                 width = rect.right as u32;
                 height = rect.bottom as u32;
@@ -337,7 +362,47 @@ unsafe fn probe(secs: u64) -> Result<()> {
                 resizes += 1;
             }
             let begin = Instant::now();
-            upload.fill(frame);
+            let mut receive_at = None;
+            let mut frame_to_recycle = None;
+            if let Some(rt) = &runtime {
+                let connected =
+                    rt.connected.load(Ordering::Acquire) && rt.enabled.load(Ordering::Relaxed);
+                let sid = rt.session.load(Ordering::Acquire);
+                if !connected || sid != displayed_session {
+                    if blank && displayed_session == sid {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    std::slice::from_raw_parts_mut(upload.mapped, upload.pitch * height as usize)
+                        .fill(0);
+                    blank = true;
+                    displayed_session = sid;
+                    rt.cleared.fetch_add(1, Ordering::Relaxed);
+                } else if let Some(f) = rt.take() {
+                    if f.session != sid || f.bytes.len() != poc_session::FRAME_BYTES {
+                        rt.recycle(f.bytes);
+                        continue;
+                    }
+                    let dest = std::slice::from_raw_parts_mut(
+                        upload.mapped,
+                        upload.pitch * height as usize,
+                    );
+                    for y in 0..height as usize {
+                        dest[y * upload.pitch..y * upload.pitch + width as usize * 4]
+                            .copy_from_slice(
+                                &f.bytes[y * width as usize * 4..(y + 1) * width as usize * 4],
+                            );
+                    }
+                    receive_at = Some(f.at);
+                    frame_to_recycle = Some(f.bytes);
+                    blank = false;
+                } else {
+                    std::thread::sleep(Duration::from_micros(100));
+                    continue;
+                }
+            } else {
+                upload.fill(frame);
+            }
             let filled = Instant::now();
             let back: ID3D12Resource = swap.GetBuffer(swap.GetCurrentBackBufferIndex())?;
             gpu.allocator.Reset()?;
@@ -395,6 +460,14 @@ unsafe fn probe(secs: u64) -> Result<()> {
                 occluded += 1;
             }
             let presented = Instant::now();
+            if let Some(rt) = &runtime {
+                if let Some(at) = receive_at {
+                    rt.record_present(at, fenced, presented);
+                }
+                if let Some(bytes) = frame_to_recycle {
+                    rt.recycle(bytes);
+                }
+            }
             if rows.len() < rows.capacity() {
                 rows.push([
                     begin.duration_since(start).as_secs_f64(),
@@ -409,7 +482,7 @@ unsafe fn probe(secs: u64) -> Result<()> {
             if now > next + interval {
                 next = now;
             }
-            while Instant::now() < next {
+            while runtime.is_none() && Instant::now() < next {
                 if next.duration_since(Instant::now()) > Duration::from_millis(2) {
                     std::thread::sleep(Duration::from_millis(1));
                 } else {
@@ -426,10 +499,18 @@ unsafe fn probe(secs: u64) -> Result<()> {
         let mut fence: Vec<_> = rows.iter().map(|r| r[2]).collect();
         let mut present: Vec<_> = rows.iter().map(|r| r[3]).collect();
         let mut intervals: Vec<_> = rows.windows(2).map(|w| (w[1][0] - w[0][0]) * 1e6).collect();
-        println!(
-            "{}",
-            serde_json::json!({"schema":1,"adapter":adapter_name,"tearing_supported":tearing_supported,"target_fps":144,"frames":frame,"seconds":elapsed,"submit_fps":frame as f64/elapsed,"resize_count":resizes,"closed_early":quit,"occluded_presents":occluded,"cpu_fill_us":stats(&mut fill),"submit_to_fence_us":stats(&mut fence),"present_call_us":stats(&mut present),"frame_interval_us":stats(&mut intervals),"samples_columns":["elapsed_s","cpu_fill_us","submit_to_fence_us","present_us"],"samples":rows})
-        );
+        if let Some(rt) = &runtime {
+            println!(
+                "{}",
+                serde_json::json!({"render_exit":true,"tearing":tearing_supported,"adapter":adapter_name,"resizes":resize_stage,"frames":frame})
+            );
+            rt.quit.store(true, Ordering::Relaxed);
+        } else {
+            println!(
+                "{}",
+                serde_json::json!({"schema":1,"adapter":adapter_name,"tearing_supported":tearing_supported,"target_fps":144,"frames":frame,"seconds":elapsed,"submit_fps":frame as f64/elapsed,"resize_count":resizes,"closed_early":quit,"occluded_presents":occluded,"cpu_fill_us":stats(&mut fill),"submit_to_fence_us":stats(&mut fence),"present_call_us":stats(&mut present),"frame_interval_us":stats(&mut intervals),"samples_columns":["elapsed_s","cpu_fill_us","submit_to_fence_us","present_us"],"samples":rows})
+            );
+        }
         Ok(())
     }
 }

@@ -1,9 +1,15 @@
 #[cfg(windows)]
 mod present;
+#[cfg(windows)]
+mod streaming;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
-    present::run()?;
+    if std::env::args().any(|a| a == "--stream") {
+        streaming::run()?;
+    } else {
+        present::run()?;
+    }
     #[cfg(not(windows))]
     eprintln!("windows-present-probe requires Windows");
     Ok(())

@@ -5520,8 +5520,12 @@ dependencies = [
 name = "windows-present-probe"
 version = "0.1.0"
 dependencies = [
+ "poc-control",
+ "poc-session",
  "serde_json",
+ "socket2 0.5.10",
  "windows 0.62.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
