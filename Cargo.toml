@@ -5,6 +5,7 @@ members = [
     "crates/stream-protocol",
     "tools/network/poc-udp-runner",
     "crates/poc-control",
+    "platform/macos",
 ]
 
 [workspace.package]

@@ -1,0 +1,25 @@
+#[cfg(target_os = "macos")]
+mod capture;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::args().len() == 1 {
+            // Finder launches are visible and persistent; argument-driven probes remain headless.
+            let granted = capture::screen_access();
+            poc_control::run_with_status(format!(
+                "Screen recording permission: {}",
+                if granted {
+                    "granted"
+                } else {
+                    "required in System Settings"
+                }
+            ));
+        } else {
+            capture::run()?;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    eprintln!("macos-capture-probe requires macOS");
+    Ok(())
+}

@@ -1,0 +1,16 @@
+[package]
+name = "macos-capture-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = { version = "=12.0.2", features = ["macos_15_0"] }
+serde_json = "1"
+apple-cf = { version = "=0.12.0", default-features = false, features = ["cv"] }
+poc-control = { path = "../../crates/poc-control" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
