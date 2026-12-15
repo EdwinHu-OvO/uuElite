@@ -6,6 +6,7 @@ members = [
     "tools/network/poc-udp-runner",
     "crates/poc-control",
     "platform/macos",
+    "platform/windows",
 ]
 
 [workspace.package]
