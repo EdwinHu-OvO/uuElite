@@ -657,6 +657,25 @@ impl Receiver {
     pub const fn stats(&self) -> ReceiverStats {
         self.stats
     }
+    /// Reserve the bounded staging and output pools before live traffic starts.
+    /// This avoids late allocation when a rare delayed frame overlaps another.
+    pub fn preallocate_buffers(&mut self) {
+        while self.slots.len() + self.free_slots.len() < self.config.max_frames {
+            self.free_slots.push(FrameSlot::new(
+                0,
+                Instant::now(),
+                self.config.expected_slices,
+                self.config.expected_packets_per_slice,
+                self.slot_stride,
+            ));
+        }
+        let bytes = usize::from(self.config.expected_slices)
+            * usize::from(self.config.expected_packets_per_slice)
+            * self.slot_stride;
+        while self.free_payloads.len() < self.config.max_frames + 1 {
+            self.free_payloads.push(Vec::with_capacity(bytes));
+        }
+    }
     pub fn recycle_frame_buffer(&mut self, mut payload: Vec<u8>) {
         if self.free_payloads.len() <= self.config.max_frames {
             payload.clear();
@@ -959,6 +978,45 @@ pub fn decode_packet(datagram: &[u8]) -> Result<PacketRef<'_>, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preallocated_buffers_remain_bounded_and_reuse_after_frames() {
+        let mut receiver = Receiver::new(ReceiverConfig {
+            session_id: 7,
+            config_epoch: 1,
+            expected_slices: 1,
+            expected_packets_per_slice: 2,
+            max_datagram_bytes: 64,
+            ..ReceiverConfig::default()
+        });
+        receiver.preallocate_buffers();
+        receiver.preallocate_buffers();
+        for id in 1..=100 {
+            let data = vec![id as u8; 64];
+            let packets = packetize_slice(
+                id,
+                7,
+                1,
+                0,
+                &data,
+                0,
+                PacketizerConfig {
+                    max_udp_payload: 64,
+                },
+            )
+            .unwrap();
+            for p in packets {
+                if let ReceiveEvent::FrameComplete { payload, .. } =
+                    receiver.on_datagram(p.bytes.as_ref(), Instant::now())
+                {
+                    assert_eq!(payload, data);
+                    receiver.recycle_frame_buffer(payload);
+                }
+            }
+            assert_eq!(receiver.free_slots.len(), 3);
+            assert_eq!(receiver.free_payloads.len(), 4);
+        }
+        assert_eq!(receiver.stats.completed_frames, 100);
+    }
     fn packets(frame_id: u32, data: &[u8]) -> Vec<OutgoingPacket> {
         packetize_slice(
             frame_id,
