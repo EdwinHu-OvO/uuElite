@@ -1,0 +1,63 @@
+   Compiling poc-control v0.1.0 (D:\Projects\uuElite\crates\poc-control)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.19s
+     Running unittests src\main.rs (target\debug\build\macos-capture-probe/2229f01df54024d7\out\macos_capture_probe-2229f01df54024d7.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\build\poc-control/a06568fd06d31220\out\poc_control-a06568fd06d31220.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\build\poc-udp-runner/638f3ad7c79c8172\out\poc_udp_runner-638f3ad7c79c8172.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\build\stream-core/6f81a592f7e687db\out\stream_core-6f81a592f7e687db.exe)
+
+running 9 tests
+test tests::expired_incomplete_frame_does_not_block_new_frame ... ok
+test tests::pacer_preserves_average_rate_under_small_jitter ... ok
+test tests::multi_slice_drops_including_full_slice_and_tail_recover_via_send_ring ... ok
+test tests::pacer_resets_after_long_scheduler_delay ... ok
+test tests::frame_eviction_counts_expired_frame ... ok
+test tests::packetization_and_ring_are_bounded ... ok
+test tests::receiver_reassembles_out_of_order_and_requests_once ... ok
+test tests::stale_session_and_wrap_order_are_rejected ... ok
+test tests::multi_slice_ordered_arrival_emits_zero_false_nacks_and_completes ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\build\stream-protocol/42c66bd4d6fb9df6\out\stream_protocol-42c66bd4d6fb9df6.exe)
+
+running 4 tests
+test tests::header_round_trip ... ok
+test tests::hello_and_nack_round_trip_and_reserved_checks ... ok
+test tests::rejects_nack_bits_outside_slice_packet_count ... ok
+test tests::rejects_truncated_bad_magic_version_and_length ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\build\windows-present-probe/802ebd532ec8dce0\out\windows_present_probe-802ebd532ec8dce0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests stream_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests stream_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

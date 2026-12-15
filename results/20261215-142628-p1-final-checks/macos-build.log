@@ -1,0 +1,61 @@
+info: syncing channel updates for 1.100.0-aarch64-apple-darwin
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 6 components
+warn: the missing active toolchain `1.100.0-aarch64-apple-darwin` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded doom-fish-utils v0.4.3
+  Downloaded serde_core v1.0.230
+  Downloaded memchr v2.8.4
+  Downloaded doom-fish-utils v0.5.0
+  Downloaded apple-metal v0.10.4
+  Downloaded serde_json v1.0.157
+  Downloaded screencapturekit v12.0.2
+   Compiling apple-metal v0.10.4
+   Compiling serde_core v1.0.230
+   Compiling apple-cf v0.12.0
+   Compiling zmij v1.0.23
+   Compiling doom-fish-utils v0.4.3
+   Compiling doom-fish-utils v0.5.0
+   Compiling screencapturekit v12.0.2
+   Compiling serde_json v1.0.157
+   Compiling memchr v2.8.4
+   Compiling itoa v1.0.19
+   Compiling macos-capture-probe v0.1.0 (/private/tmp/uuelite-p1-20261215/platform/macos)
+error: linking with `cc` failed: exit status: 1
+  |
+  = note:  "cc" "/private/tmp/uuelite-p1-20261215/target/debug/build/macos-capture-probe/3e4e0d67e650a6bc/out/rustcWPGp0w/symbols.o" "<105 object files omitted>" "-framework" "CoreGraphics" "/private/tmp/uuelite-p1-20261215/target/debug/build/serde_json/ac2b82e4980d3207/out/libserde_json-ac2b82e4980d3207.rlib" "/private/tmp/uuelite-p1-20261215/target/debug/build/memchr/7e718d821d7ad7b7/out/libmemchr-7e718d821d7ad7b7.rlib" "/private/tmp/uuelite-p1-20261215/target/debug/build/itoa/2be51f90698f7b8c/out/libitoa-2be51f90698f7b8c.rlib" "/private/tmp/uuelite-p1-20261215/target/debug/build/zmij/28a15af03a813634/out/libzmij-28a15af03a813634.rlib" "/private/tmp/uuelite-p1-20261215/target/debug/build/serde_core/dac7300244cf221d/out/libserde_core-dac7300244cf221d.rlib" "/private/tmp/uuelite-p1-20261215/target/debug/build/screencapturekit/6534f0c64ca6d507/out/libscreencapturekit-6534f0c64ca6d507.rlib" "/private/tmp/uuelite-p1-20261215/target/debug/build/apple-metal/fc34e07782e6a39c/out/libapple_metal-fc34e07782e6a39c.rlib" "/private/tmp/uuelite-p1-20261215/target/debug/build/doom-fish-utils/4733d9be422e647e/out/libdoom_fish_utils-4733d9be422e647e.rlib" "/private/tmp/uuelite-p1-20261215/target/debug/build/apple-cf/2e51e92dbdf71ed1/out/libapple_cf-2e51e92dbdf71ed1.rlib" "/private/tmp/uuelite-p1-20261215/target/debug/build/doom-fish-utils/e39ed961ab952768/out/libdoom_fish_utils-e39ed961ab952768.rlib" "<sysroot>/lib/rustlib/aarch64-apple-darwin/lib/{libstd-*,libpanic_unwind-*,libobject-*,libmemchr-*,libaddr2line-*,libgimli-*,libcfg_if-*,librustc_demangle-*,libstd_detect-*,libhashbrown-*,librustc_std_workspace_alloc-*,libminiz_oxide-*,libadler2-*,libunwind-*,liblibc-*,librustc_std_workspace_core-*,liballoc-*,libcore-*,libcompiler_builtins-*}.rlib" "-framework" "Metal" "-framework" "QuartzCore" "-framework" "Foundation" "-framework" "CoreGraphics" "-framework" "CoreMedia" "-framework" "IOSurface" "-framework" "Metal" "-framework" "MetalFX" "-framework" "Foundation" "-framework" "IOSurface" "-framework" "ApplicationServices" "-framework" "CoreGraphics" "-framework" "IOSurface" "-framework" "CoreFoundation" "-framework" "CoreMedia" "-framework" "CoreVideo" "-framework" "Metal" "-framework" "Foundation" "-lSystem" "-lc" "-lm" "-arch" "arm64" "-mmacosx-version-min=11.0.0" "-L" "/private/tmp/uuelite-p1-20261215/target/debug/build/apple-cf/b9997bd4d818383c/out/swift-build/out/Products/Release" "-L" "/private/tmp/uuelite-p1-20261215/target/debug/build/screencapturekit/85daffc5fbf7566f/out/swift-build-arm64-sdk27-2-defines-8677578ee2a3a689/out/Products/Release" "-L" "/private/tmp/uuelite-p1-20261215/target/debug/build/apple-metal/67088a74f1b0a6da/out/swift-build/out/Products/Release" "-L" "/Library/Developer/CommandLineTools/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx" "-o" "/private/tmp/uuelite-p1-20261215/target/debug/build/macos-capture-probe/3e4e0d67e650a6bc/out/macos_capture_probe" "-Wl,-dead_strip" "-nodefaultlibs"
+  = note: some arguments are omitted. use `--verbose` to show all linker arguments
+  = note: ld: warning: search path '/Library/Developer/CommandLineTools/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx' not found
+          ld: warning: object file (/private/tmp/uuelite-p1-20261215/target/debug/build/screencapturekit/6534f0c64ca6d507/out/libscreencapturekit-6534f0c64ca6d507.rlib[20](ScreenCaptureKitBridge.o)) was built for newer 'macOS' version (12.3) than being linked (11.0)
+          ld: warning: object file (/private/tmp/uuelite-p1-20261215/target/debug/build/screencapturekit/6534f0c64ca6d507/out/libscreencapturekit-6534f0c64ca6d507.rlib[21](ScreenCaptureKitCoreMediaBridge.o)) was built for newer 'macOS' version (12.3) than being linked (11.0)
+          ld: warning: object file (/private/tmp/uuelite-p1-20261215/target/debug/build/screencapturekit/6534f0c64ca6d507/out/libscreencapturekit-6534f0c64ca6d507.rlib[22](MetalBridge.o)) was built for newer 'macOS' version (12.3) than being linked (11.0)
+          ld: warning: object file (/private/tmp/uuelite-p1-20261215/target/debug/build/apple-metal/fc34e07782e6a39c/out/libapple_metal-fc34e07782e6a39c.rlib[13](AppleMetalSwiftBridge.o)) was built for newer 'macOS' version (12.0) than being linked (11.0)
+          ld: warning: object file (/private/tmp/uuelite-p1-20261215/target/debug/build/apple-cf/2e51e92dbdf71ed1/out/libapple_cf-2e51e92dbdf71ed1.rlib[13](AppleCFBridge.o)) was built for newer 'macOS' version (12.0) than being linked (11.0)
+          ld: warning: object file (/private/tmp/uuelite-p1-20261215/target/debug/build/apple-cf/2e51e92dbdf71ed1/out/libapple_cf-2e51e92dbdf71ed1.rlib[14](CoreGraphicsBridge.o)) was built for newer 'macOS' version (12.0) than being linked (11.0)
+          ld: warning: object file (/private/tmp/uuelite-p1-20261215/target/debug/build/apple-cf/2e51e92dbdf71ed1/out/libapple_cf-2e51e92dbdf71ed1.rlib[15](IOSurfaceBridge.o)) was built for newer 'macOS' version (12.0) than being linked (11.0)
+          ld: warning: object file (/private/tmp/uuelite-p1-20261215/target/debug/build/apple-cf/2e51e92dbdf71ed1/out/libapple_cf-2e51e92dbdf71ed1.rlib[16](DispatchBridge.o)) was built for newer 'macOS' version (12.0) than being linked (11.0)
+          ld: warning: object file (/private/tmp/uuelite-p1-20261215/target/debug/build/apple-cf/2e51e92dbdf71ed1/out/libapple_cf-2e51e92dbdf71ed1.rlib[17](CoreMediaBridge.o)) was built for newer 'macOS' version (12.0) than being linked (11.0)
+          ld: warning: object file (/private/tmp/uuelite-p1-20261215/target/debug/build/apple-cf/2e51e92dbdf71ed1/out/libapple_cf-2e51e92dbdf71ed1.rlib[18](CoreVideoBridge.o)) was built for newer 'macOS' version (12.0) than being linked (11.0)
+          ld: warning: object file (/private/tmp/uuelite-p1-20261215/target/debug/build/apple-cf/2e51e92dbdf71ed1/out/libapple_cf-2e51e92dbdf71ed1.rlib[19](CoreFoundationBridge.o)) was built for newer 'macOS' version (12.0) than being linked (11.0)
+          ld: warning: Could not find or use auto-linked library 'swiftCompatibility56': library 'swiftCompatibility56' not found
+          ld: warning: Could not find or use auto-linked library 'swiftCompatibilityPacks': library 'swiftCompatibilityPacks' not found
+          ld: warning: Could not find or use auto-linked framework 'CoreAudioTypes': framework 'CoreAudioTypes' not found
+          ld: warning: Could not parse or use implicit file '/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/SwiftUICore.framework/Versions/A/SwiftUICore.tbd': cannot link directly with 'SwiftUICore' because product being built is not an allowed client of it
+          Undefined symbols for architecture arm64:
+            "__swift_FORCE_LOAD_$_swiftCompatibility56", referenced from:
+                __swift_FORCE_LOAD_$_swiftCompatibility56_$_ScreenCaptureKitBridge in libscreencapturekit-6534f0c64ca6d507.rlib[20](ScreenCaptureKitBridge.o)
+                __swift_FORCE_LOAD_$_swiftCompatibility56_$_ScreenCaptureKitCoreMediaBridge in libscreencapturekit-6534f0c64ca6d507.rlib[21](ScreenCaptureKitCoreMediaBridge.o)
+                __swift_FORCE_LOAD_$_swiftCompatibility56_$_MetalBridge in libscreencapturekit-6534f0c64ca6d507.rlib[22](MetalBridge.o)
+                __swift_FORCE_LOAD_$_swiftCompatibility56_$_AppleMetalSwiftBridge in libapple_metal-fc34e07782e6a39c.rlib[13](AppleMetalSwiftBridge.o)
+                __swift_FORCE_LOAD_$_swiftCompatibility56_$_AppleCFBridge in libapple_cf-2e51e92dbdf71ed1.rlib[13](AppleCFBridge.o)
+                __swift_FORCE_LOAD_$_swiftCompatibility56_$_CoreGraphicsBridge in libapple_cf-2e51e92dbdf71ed1.rlib[14](CoreGraphicsBridge.o)
+                __swift_FORCE_LOAD_$_swiftCompatibility56_$_IOSurfaceBridge in libapple_cf-2e51e92dbdf71ed1.rlib[15](IOSurfaceBridge.o)
+                ...
+          ld: symbol(s) not found for architecture arm64
+          clang: error: linker command failed with exit code 1 (use -v to see invocation)
+          
+
+error: could not compile `macos-capture-probe` (bin "macos-capture-probe") due to 1 previous error

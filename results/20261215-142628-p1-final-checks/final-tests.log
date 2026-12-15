@@ -1,0 +1,76 @@
+   Compiling poc-control v0.1.0 (/Users/edwinh/Projects/uuElite/crates/poc-control)
+   Compiling macos-capture-probe v0.1.0 (/Users/edwinh/Projects/uuElite/platform/macos)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.49s
+     Running unittests src/main.rs (target/debug/build/macos-capture-probe/24ab182fea8f8534/out/macos_capture_probe-24ab182fea8f8534)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/poc-control/3105d63a2fa7904a/out/poc_control-3105d63a2fa7904a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/poc-control/aea897eca620a81c/out/poc_control-aea897eca620a81c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/poc-udp-runner/f82e3f4a3e31eda0/out/poc_udp_runner-f82e3f4a3e31eda0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/stream-core/07f48f94277437bd/out/stream_core-07f48f94277437bd)
+
+running 9 tests
+test tests::expired_incomplete_frame_does_not_block_new_frame ... ok
+test tests::frame_eviction_counts_expired_frame ... ok
+test tests::pacer_resets_after_long_scheduler_delay ... ok
+test tests::stale_session_and_wrap_order_are_rejected ... ok
+test tests::receiver_reassembles_out_of_order_and_requests_once ... ok
+test tests::packetization_and_ring_are_bounded ... ok
+test tests::pacer_preserves_average_rate_under_small_jitter ... ok
+test tests::multi_slice_drops_including_full_slice_and_tail_recover_via_send_ring ... ok
+test tests::multi_slice_ordered_arrival_emits_zero_false_nacks_and_completes ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/stream-protocol/7233c144478d7362/out/stream_protocol-7233c144478d7362)
+
+running 4 tests
+test tests::header_round_trip ... ok
+test tests::hello_and_nack_round_trip_and_reserved_checks ... ok
+test tests::rejects_truncated_bad_magic_version_and_length ... ok
+test tests::rejects_nack_bits_outside_slice_packet_count ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/windows-present-probe/b26f438215c5d1e4/out/windows_present_probe-b26f438215c5d1e4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests poc_control
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests stream_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests stream_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

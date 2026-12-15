@@ -17,6 +17,9 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 
 ## 过程记录
 
+- [P1 平台探针边界与测量约定（2026-12-15）](records/2026-12-15-p1-platform-boundaries.md)：GPUI 版本、平台 FFI、窗口分离、计时口径与 Mac 应用授权/启动约定。
+- [P1 平台探针与 GPUI 实测（2026-12-15）](records/2026-12-15-p1-platform-probes.md)：六组 BGRA/l10r 真采集、DXGI tearing/144 Hz 提交、两端 UI 构建启动、Mac 授权与可见窗口修复；P1 通过，尚未验证 4K144。
+
 - [项目骨架与模块边界（2026-12-14）](records/2026-12-14-project-scaffold.md)：初始目录结构、Rust 与原生模块职责和待定接口。
 - [架构设计与 Roadmap（2026-12-14）](records/2026-12-14-architecture-roadmap.md)：记录如何将方案整理成可验证架构和阶段门。
 - [GPUI 客户端技术栈与交互协议占位（2026-12-14）](records/2026-12-14-gpui-stack.md)：记录两端 UI 框架决定和空白协议文档入口。
