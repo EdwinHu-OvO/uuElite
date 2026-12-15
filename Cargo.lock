@@ -3429,6 +3429,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "poc-session"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "serde_json",
+ "stream-core",
+ "stream-protocol",
+]
+
+[[package]]
 name = "poc-udp-runner"
 version = "0.1.0"
 dependencies = [

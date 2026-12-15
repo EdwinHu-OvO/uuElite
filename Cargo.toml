@@ -5,6 +5,7 @@ members = [
     "crates/stream-protocol",
     "tools/network/poc-udp-runner",
     "crates/poc-control",
+    "crates/poc-session",
     "platform/macos",
     "platform/windows",
 ]
