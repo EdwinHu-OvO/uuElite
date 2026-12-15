@@ -1,0 +1,56 @@
+{
+  "directory": "results\\20261215-160600-p2-windows",
+  "interval_s": [
+    5.0042531,
+    74.1032096
+  ],
+  "duration_s": 69.0989565,
+  "delta": {
+    "frames": 3916,
+    "presented": 3916,
+    "captured": 0,
+    "bytes": 33201443868,
+    "packets": 2157079,
+    "nacks": 10146,
+    "requested": 10579,
+    "recovered": 10519,
+    "retransmitted": 0,
+    "expired": 59,
+    "replaced": 0,
+    "errors": 0,
+    "sessions": 0
+  },
+  "frame_fps": 56.67234641958739,
+  "present_fps": 56.67234641958739,
+  "wire_payload_Gbps": 3.84392998675747,
+  "nack_recovery_ratio": 0.9943283864259381,
+  "memory": {
+    "kind": "Private bytes",
+    "min_MiB": 207.69140625,
+    "max_MiB": 208.44921875,
+    "first_MiB": 208.44921875,
+    "last_MiB": 207.9609375,
+    "slope_MiB_per_minute": 0.14605779956919246
+  },
+  "latency_last_4096": {
+    "capture_copy_ms": null,
+    "callback_to_send_ms": null,
+    "receive_to_upload_ms": {
+      "n": 4096,
+      "p50": 1.361,
+      "p95": 5.0194,
+      "p99": 5.8467,
+      "max": 9.385900000000001
+    },
+    "present_call_ms": {
+      "n": 4096,
+      "p50": 0.1487,
+      "p95": 0.2273,
+      "p99": 0.2795,
+      "max": 0.46690000000000004
+    }
+  },
+  "states": [
+    "Streaming"
+  ]
+}

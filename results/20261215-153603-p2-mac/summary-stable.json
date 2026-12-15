@@ -1,0 +1,56 @@
+{
+  "directory": "results\\20261215-153603-p2-mac",
+  "interval_s": [
+    288.029740458,
+    889.506251583
+  ],
+  "duration_s": 601.476511125,
+  "delta": {
+    "frames": 34636,
+    "presented": 0,
+    "captured": 34636,
+    "bytes": 287883929628,
+    "packets": 18703440,
+    "nacks": 4,
+    "requested": 39,
+    "recovered": 0,
+    "retransmitted": 39,
+    "expired": 0,
+    "replaced": 0,
+    "errors": 0,
+    "sessions": 0
+  },
+  "frame_fps": 57.58495861329135,
+  "present_fps": 0.0,
+  "wire_payload_Gbps": 3.8290297200739256,
+  "nack_recovery_ratio": 0.0,
+  "memory": {
+    "kind": "RSS",
+    "min_MiB": 122.453125,
+    "max_MiB": 155.515625,
+    "first_MiB": 155.515625,
+    "last_MiB": 126.4375,
+    "slope_MiB_per_minute": -4.084374261020539
+  },
+  "latency_last_4096": {
+    "capture_copy_ms": {
+      "n": 4096,
+      "p50": 4.396,
+      "p95": 7.687417,
+      "p99": 8.125874999999999,
+      "max": 12.43475
+    },
+    "callback_to_send_ms": {
+      "n": 4096,
+      "p50": 15.268208999999999,
+      "p95": 18.536625,
+      "p99": 19.045625,
+      "max": 23.430875
+    },
+    "receive_to_upload_ms": null,
+    "present_call_ms": null
+  },
+  "states": [
+    "Streaming"
+  ]
+}

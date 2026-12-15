@@ -1,0 +1,1 @@
+seconds=680 pacing_MBps=800

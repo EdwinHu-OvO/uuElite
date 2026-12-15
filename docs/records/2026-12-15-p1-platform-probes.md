@@ -2,6 +2,8 @@
 
 日期：2026-12-15。结论：**P1 退出标准通过，可以进入 P2 低档位直通；尚未实现或验证 4K144 串流。**
 
+后续更正：P2 目视检查发现 macOS GPUI 未启用 `font-kit`，P1 记录的窗口启动/色块渲染不代表文字绘制通过。P2 已启用字体后端并确认可见文字，详见 [P2 实测记录](2026-12-15-p2-desktop-stream.md)。原始 P1 数据保留。
+
 ## 实现与设备
 
 - 共享 UI：`crates/poc-control`，GPUI 与 gpui_platform 均精确锁定 **0.3.0**，Rust **1.100.0**、同一 Cargo.lock。Windows 控制窗口与原生 DXGI 窗口独立，Mac UI 与媒体 Metal Device 独立持有。

@@ -1,0 +1,114 @@
+[
+  {
+    "Path": "D:\\Projects\\uuElite\\tools\\platform\\summarize_p2.py",
+    "Hash": "493984A27323A115CA657269E38C65B8FB3D58D4E7968AFD586FD7F262D82017"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\tools\\platform\\Run-WindowsStream.ps1",
+    "Hash": "73648EF767F0B17DF8B3AF6836379664A865A27CB4739FC0C35E40449996CD3A"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\tools\\platform\\Run-WindowsProbe.ps1",
+    "Hash": "4E049167526D182F42E647A918C08E63D4DD69C90603C3272FACCE4C0497F6E5"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\tools\\platform\\Run-MacStream.sh",
+    "Hash": "7CDD5F8BE35A95716301B36F852695ED0D45BC0679E552892CBF5AB4D24D413F"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\tools\\platform\\Run-MacCaptureProbes.sh",
+    "Hash": "7F9EFC5E7088B8F96991D0BB9484BC5D9AEF8B5AFFC4B3AA34A6377B0204BA3F"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\tools\\platform\\README.md",
+    "Hash": "427BB541BA20163DB6253B93269C91C27DF40F2C84148266022A3548C9B17325"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\tools\\platform\\Bundle-CaptureProbe.sh",
+    "Hash": "E3FEB95B505BE97629164F2D99C8607775D6713E9CD7E39CFC72E2DB6930CB87"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\windows\\Cargo.toml",
+    "Hash": "6FEB7C964A241AFCBAAEDD69DE2AC6115AA5E4E97C2B912DAA37308298A14568"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\windows\\src\\streaming.rs",
+    "Hash": "F71BA1B34AF85F25C95BC674D5A96F2996C8B46C366B11FB7675B7C275DFB8B4"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\windows\\src\\present.rs",
+    "Hash": "7289374F17275E4C3B3ABFEF3A8E783FC5A451CD2EAA885A4C0BAF2424BCF566"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\windows\\src\\main.rs",
+    "Hash": "CDFDA271091EABD884FED1200ECB389731E2AF597BAFDCD9668AA858AE5817CD"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\windows\\README.md",
+    "Hash": "447EA66FF2A8FB501913E124053F195738421B73503D162F1C2E34C4AA659E30"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\crates\\stream-protocol\\src\\lib.rs",
+    "Hash": "C2EF1DD5D0DBBF39B1A7F9B321C20E07FD57D2E2BC41E312A5D4293619DEEF4C"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\crates\\stream-protocol\\Cargo.toml",
+    "Hash": "54D474FE06787F1F4BD8CD1F2A114B2584C29D9DF6C35875B7579D8A3AEAE036"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\crates\\poc-session\\src\\lib.rs",
+    "Hash": "5434657A902EB20D267B3B273CE3CA9209654AD008BCF5A4367D6EACDCA381C3"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\crates\\poc-session\\Cargo.toml",
+    "Hash": "0BD03957F6DD07849E6DB620F9E3B0E6F0F1CD9359D5E5E7A1CCEB436803A25C"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\macos\\src\\streaming.rs",
+    "Hash": "852A630540B774BDB7C9AECDD5146A406572105F40EA29D05741A29C791EB316"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\crates\\stream-core\\src\\lib.rs",
+    "Hash": "E90E9339CEF25CC8E9D050E765FA52F774EB870CB6D2721A0D82947197B22DB2"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\macos\\src\\main.rs",
+    "Hash": "F3EA6786D49F99A2C3AB3AA1FC2BCBDD54ED052B0080D819838D6E79EF03C59A"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\macos\\src\\capture.rs",
+    "Hash": "1E9E4CEB3B3C54CCBE36B8EF598ED5870768935D76D2F6D8B6C0C3FF6E376EA3"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\crates\\stream-core\\Cargo.toml",
+    "Hash": "18E369D5E6245DF35545BD7DF1AA49CF86F0347936E888703A91FA1954C87C1E"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\macos\\README.md",
+    "Hash": "17074DF5D1E1C6B717304575A0331DD26FCF3965476EC84ECCCF08CFD992AED7"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\macos\\Info.plist",
+    "Hash": "CC91A43D89C2FDA71395E44A2C4EAD6A45CA6944B822FE0F36410611C830A89E"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\macos\\Cargo.toml",
+    "Hash": "0395A6BA3DE2ECA3F16E7F5177FD666729191E72119B4A8A2E3539AB9027D0B5"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\platform\\macos\\build.rs",
+    "Hash": "D1BE531DB11E531EA7F846977EC642AECEA6F8C218C2EB218B128E7038C1D3B1"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\crates\\poc-control\\src\\main.rs",
+    "Hash": "A9A88099597C21DCC53644C7FD7587256FBCDF1D5BB9309F10D7C5A372AA9E86"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\crates\\poc-control\\src\\lib.rs",
+    "Hash": "981EEB4C1F3144DE7F396F139B20382DE43321B21EB31F1903F8230E9BCBEE8A"
+  },
+  {
+    "Path": "D:\\Projects\\uuElite\\crates\\poc-control\\Cargo.toml",
+    "Hash": "2BDF5554BB5363739E8E364582C2AE186D17A0AD30D6CDFE9A74479EE6037699"
+  }
+]

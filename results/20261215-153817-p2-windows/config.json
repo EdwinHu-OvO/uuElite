@@ -1,0 +1,7 @@
+{
+  "resize": true,
+  "build": "release",
+  "seconds": 780,
+  "drop_permille": 0,
+  "faults": false
+}
