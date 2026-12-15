@@ -3,6 +3,8 @@ mod codec;
 #[cfg(windows)]
 mod present;
 #[cfg(windows)]
+mod prores;
+#[cfg(windows)]
 mod streaming;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -1,3 +1,4 @@
+use crate::prores::{DecodedYuvLayout, ProResSoftDecoder};
 use poc_session::{Runtime, StreamProfile};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -289,7 +290,9 @@ impl StreamGpu {
         let width = u32::from(profile.width);
         let height = u32::from(profile.height);
         let is_12bpp = profile.codec == CodecMode::Block12bppV1;
-        let swap_format = if is_12bpp {
+        let is_prores = profile.codec.is_prores();
+        let uses_compute = is_12bpp || is_prores;
+        let swap_format = if uses_compute {
             DXGI_FORMAT_R10G10B10A2_UNORM
         } else {
             DXGI_FORMAT_B8G8R8A8_UNORM
@@ -356,10 +359,19 @@ impl StreamGpu {
                 .cast()?;
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
 
-            let (upload0, upload1, decode) = if is_12bpp {
-                let u0 = Upload::new_sized(&device, profile.frame_bytes, 0, width, height)?;
-                let u1 = Upload::new_sized(&device, profile.frame_bytes, 0, width, height)?;
-                let (root_sig, pso) = super::codec::create_decode_pipeline(&device)?;
+            let (upload0, upload1, decode) = if uses_compute {
+                let upload_bytes = if is_prores {
+                    width as usize * height as usize * 6
+                } else {
+                    profile.frame_bytes
+                };
+                let u0 = Upload::new_sized(&device, upload_bytes, 0, width, height)?;
+                let u1 = Upload::new_sized(&device, upload_bytes, 0, width, height)?;
+                let (root_sig, pso) = if is_prores {
+                    super::codec::create_yuv10_pipeline(&device)?
+                } else {
+                    super::codec::create_decode_pipeline(&device)?
+                };
                 let uav_heap: ID3D12DescriptorHeap =
                     device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -551,6 +563,7 @@ impl StreamGpu {
         &mut self,
         idx: usize,
         record_decode_ts: bool,
+        yuv_layout: Option<DecodedYuvLayout>,
     ) -> Result<(Instant, Instant)> {
         unsafe {
             let back: ID3D12Resource = self.swap.GetBuffer(idx as u32)?;
@@ -559,8 +572,32 @@ impl StreamGpu {
             self.list.Reset(&slot.allocator, None)?;
 
             if let Some(ref dp) = self.decode {
-                let blocks_per_row = self.width / BLOCK_PIXELS as u32;
-                let constants = [self.width, blocks_per_row, 0u32, self.height, 0u32];
+                let (constants, dispatch_x, dispatch_y) = if self.codec.is_prores() {
+                    let layout = yuv_layout.unwrap_or(DecodedYuvLayout {
+                        soft_decode_ms: 0.0,
+                        is_444: false,
+                        u_word_offset: (self.width * self.height) / 2,
+                        v_word_offset: (self.width * self.height * 3) / 4,
+                    });
+                    (
+                        [
+                            self.width,
+                            self.height,
+                            u32::from(layout.is_444),
+                            layout.u_word_offset,
+                            layout.v_word_offset,
+                        ],
+                        (self.width / 2).div_ceil(32),
+                        self.height.div_ceil(4),
+                    )
+                } else {
+                    let blocks_per_row = self.width / BLOCK_PIXELS as u32;
+                    (
+                        [self.width, blocks_per_row, 0u32, self.height, 0u32],
+                        blocks_per_row.div_ceil(32),
+                        self.height.div_ceil(4),
+                    )
+                };
                 let q0 = (idx * 2) as u32;
                 let q1 = q0 + 1;
                 if record_decode_ts {
@@ -580,8 +617,7 @@ impl StreamGpu {
                     2,
                     dp.uav_heap.GetGPUDescriptorHandleForHeapStart(),
                 );
-                self.list
-                    .Dispatch(blocks_per_row.div_ceil(32), self.height.div_ceil(4), 1);
+                self.list.Dispatch(dispatch_x, dispatch_y, 1);
                 if record_decode_ts {
                     self.list
                         .EndQuery(&dp.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, q1);
@@ -826,6 +862,19 @@ unsafe fn render_stream_frames(
     unsafe {
         let mut current_profile = rt.active_profile();
         let mut gpu = StreamGpu::new(hwnd, &current_profile)?;
+        let mut prores_decoder: Option<ProResSoftDecoder> = if current_profile.codec.is_prores() {
+            let default_threads = if current_profile.codec == CodecMode::ProRes4444 {
+                16
+            } else {
+                12
+            };
+            Some(
+                ProResSoftDecoder::new(default_threads)
+                    .map_err(|e| windows::core::Error::new(E_FAIL, e))?,
+            )
+        } else {
+            None
+        };
         let mut frame = 0u64;
         let mut displayed_session = 0u32;
         let mut blank = false;
@@ -853,6 +902,20 @@ unsafe fn render_stream_frames(
                         drop(gpu);
                         current_profile = negotiated;
                         gpu = StreamGpu::new(hwnd, &current_profile)?;
+                        prores_decoder = if current_profile.codec.is_prores() {
+                            let default_threads = if current_profile.codec == CodecMode::ProRes4444
+                            {
+                                16
+                            } else {
+                                12
+                            };
+                            Some(
+                                ProResSoftDecoder::new(default_threads)
+                                    .map_err(|e| windows::core::Error::new(E_FAIL, e))?,
+                            )
+                        } else {
+                            None
+                        };
                         blank = false;
                     }
                 }
@@ -866,11 +929,28 @@ unsafe fn render_stream_frames(
                 }
                 {
                     let slot = &gpu.slots[idx];
-                    // Zero-fill is black for both BGRA8 and Block12bppV1 (mode=0, C0=C1=black).
-                    std::slice::from_raw_parts_mut(slot.upload.mapped, slot.upload.size_bytes)
-                        .fill(0);
+                    let buf =
+                        std::slice::from_raw_parts_mut(slot.upload.mapped, slot.upload.size_bytes);
+                    if gpu.codec.is_prores() {
+                        // Fill neutral black YUV422P10LE (Y=64, U=512, V=512).
+                        let y_bytes = gpu.width as usize * gpu.height as usize * 2;
+                        let uv_bytes = y_bytes;
+                        let y_u16 = std::slice::from_raw_parts_mut(
+                            buf.as_mut_ptr().cast::<u16>(),
+                            y_bytes / 2,
+                        );
+                        y_u16.fill(64);
+                        let uv_u16 = std::slice::from_raw_parts_mut(
+                            buf.as_mut_ptr().add(y_bytes).cast::<u16>(),
+                            uv_bytes / 2,
+                        );
+                        uv_u16.fill(512);
+                    } else {
+                        // Zero-fill is black for both BGRA8 and Block12bppV1 (mode=0, C0=C1=black).
+                        buf.fill(0);
+                    }
                 }
-                gpu.submit_and_present(idx, false)?;
+                gpu.submit_and_present(idx, false, None)?;
                 blank = true;
                 displayed_session = sid;
                 rt.cleared.fetch_add(1, Ordering::Relaxed);
@@ -883,10 +963,12 @@ unsafe fn render_stream_frames(
             let connected_now =
                 rt.connected.load(Ordering::Acquire) && rt.enabled.load(Ordering::Acquire);
             let sid_now = rt.session.load(Ordering::Acquire);
-            if !connected_now
-                || f.session != sid_now
-                || sid_now != displayed_session
-                || f.bytes.len() != current_profile.frame_bytes
+            let valid_len = if current_profile.codec.is_prores() {
+                !f.bytes.is_empty() && f.bytes.len() <= current_profile.frame_bytes
+            } else {
+                f.bytes.len() == current_profile.frame_bytes
+            };
+            if !connected_now || f.session != sid_now || sid_now != displayed_session || !valid_len
             {
                 rt.recycle(f.bytes);
                 continue;
@@ -895,11 +977,31 @@ unsafe fn render_stream_frames(
             if let Some(gpu_ms) = gpu.wait_slot(idx)? {
                 rt.record_gpu_decode_ms(gpu_ms);
             }
+            let mut yuv_layout = None;
             {
                 let slot = &gpu.slots[idx];
                 let dest =
                     std::slice::from_raw_parts_mut(slot.upload.mapped, slot.upload.size_bytes);
-                if gpu.codec == CodecMode::Block12bppV1 {
+                if gpu.codec.is_prores() {
+                    let Some(ref mut decoder) = prores_decoder else {
+                        rt.recycle(f.bytes);
+                        return Err(windows::core::Error::new(
+                            E_FAIL,
+                            "ProRes decoder missing for ProRes profile",
+                        ));
+                    };
+                    match decoder.decode_into_upload(&f.bytes, dest, gpu.width, gpu.height) {
+                        Ok(layout) => {
+                            rt.record_soft_decode_ms(layout.soft_decode_ms);
+                            yuv_layout = Some(layout);
+                        }
+                        Err(err) => {
+                            rt.fail(format!("ProRes soft decode failed: {err}"));
+                            rt.recycle(f.bytes);
+                            continue;
+                        }
+                    }
+                } else if gpu.codec == CodecMode::Block12bppV1 {
                     dest[..current_profile.frame_bytes].copy_from_slice(&f.bytes);
                 } else {
                     let row_bytes = gpu.width as usize * 4;
@@ -915,7 +1017,7 @@ unsafe fn render_stream_frames(
             }
             let receive_at = f.at;
             rt.recycle(f.bytes);
-            let (submitted, presented) = gpu.submit_and_present(idx, true)?;
+            let (submitted, presented) = gpu.submit_and_present(idx, true, yuv_layout)?;
             rt.record_present(receive_at, submitted, presented);
             blank = false;
             frame += 1;
@@ -928,6 +1030,8 @@ unsafe fn render_stream_frames(
                 "tearing": gpu.tearing_supported,
                 "adapter": gpu.adapter_name,
                 "profile": current_profile.name,
+                "prores_backend": prores_decoder.as_ref().map(|d| d.backend_label()),
+                "prores_threads": prores_decoder.as_ref().map(|d| d.threads()),
                 "resizes": resizes.load(Ordering::Relaxed),
                 "frames": frame,
             })

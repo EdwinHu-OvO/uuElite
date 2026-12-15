@@ -17,20 +17,50 @@ use windows::{
 };
 
 const HLSL_SOURCE: &str = include_str!("shaders/codec_12bpp_v1.hlsl");
+const YUV10_HLSL_SOURCE: &str = include_str!("shaders/yuv10_to_rgb10.hlsl");
 
 pub(crate) unsafe fn create_decode_pipeline(
     device: &ID3D12Device,
 ) -> Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     unsafe {
+        create_compute_pipeline_from_hlsl(
+            device,
+            HLSL_SOURCE,
+            s!("codec_12bpp_v1.hlsl"),
+            s!("cs_decode_12bpp_v1"),
+        )
+    }
+}
+
+pub(crate) unsafe fn create_yuv10_pipeline(
+    device: &ID3D12Device,
+) -> Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    unsafe {
+        create_compute_pipeline_from_hlsl(
+            device,
+            YUV10_HLSL_SOURCE,
+            s!("yuv10_to_rgb10.hlsl"),
+            s!("cs_yuv10_to_rgb10"),
+        )
+    }
+}
+
+unsafe fn create_compute_pipeline_from_hlsl(
+    device: &ID3D12Device,
+    source: &str,
+    source_name: windows::core::PCSTR,
+    entry_point: windows::core::PCSTR,
+) -> Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    unsafe {
         let mut shader_blob: Option<ID3DBlob> = None;
         let mut err_blob: Option<ID3DBlob> = None;
         let compile_res = D3DCompile(
-            HLSL_SOURCE.as_ptr().cast(),
-            HLSL_SOURCE.len(),
-            s!("codec_12bpp_v1.hlsl"),
+            source.as_ptr().cast(),
+            source.len(),
+            source_name,
             None,
             None,
-            s!("cs_decode_12bpp_v1"),
+            entry_point,
             s!("cs_5_1"),
             D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,

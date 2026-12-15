@@ -45,6 +45,29 @@ impl TryFrom<u8> for MessageType {
 pub enum CodecMode {
     RawPassthrough = 1,
     Block12bppV1 = 2,
+    ProRes422Lt = 3,
+    ProRes422 = 4,
+    ProRes422Hq = 5,
+    ProRes4444 = 6,
+}
+
+impl CodecMode {
+    pub const fn is_prores(self) -> bool {
+        matches!(
+            self,
+            Self::ProRes422Lt | Self::ProRes422 | Self::ProRes422Hq | Self::ProRes4444
+        )
+    }
+
+    pub const fn prores_fourcc(self) -> Option<[u8; 4]> {
+        match self {
+            Self::ProRes422Lt => Some(*b"apcs"),
+            Self::ProRes422 => Some(*b"apcn"),
+            Self::ProRes422Hq => Some(*b"apch"),
+            Self::ProRes4444 => Some(*b"ap4h"),
+            _ => None,
+        }
+    }
 }
 
 impl TryFrom<u8> for CodecMode {
@@ -54,6 +77,10 @@ impl TryFrom<u8> for CodecMode {
         match value {
             1 => Ok(Self::RawPassthrough),
             2 => Ok(Self::Block12bppV1),
+            3 => Ok(Self::ProRes422Lt),
+            4 => Ok(Self::ProRes422),
+            5 => Ok(Self::ProRes422Hq),
+            6 => Ok(Self::ProRes4444),
             _ => Err(DecodeError::UnknownCodec(value)),
         }
     }
@@ -314,6 +341,25 @@ impl NackPayload {
             slice_pkt_count: input[5],
             missing_mask,
         })
+    }
+
+    /// Decode a NACK payload for variable-size codecs whose per-slice packet count
+    /// can vary dynamically up to `max_slice_pkt_count`.
+    pub fn decode_up_to(input: &[u8], max_slice_pkt_count: u8) -> Result<Self, DecodeError> {
+        if input.len() != NACK_LEN {
+            return Err(DecodeError::InvalidPayloadLength {
+                expected: NACK_LEN,
+                actual: input.len(),
+            });
+        }
+        let slice_pkt_count = input[5];
+        if slice_pkt_count == 0
+            || slice_pkt_count > max_slice_pkt_count
+            || slice_pkt_count > MAX_SLICE_PACKETS
+        {
+            return Err(DecodeError::InvalidSlicePacketCount);
+        }
+        Self::decode(input, slice_pkt_count)
     }
 }
 

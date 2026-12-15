@@ -1,4 +1,5 @@
 use crate::codec::{LiveMetalEncoder, MetalEncodeSlot, PendingMetalEncode};
+use crate::prores::LiveProResEncoder;
 use poc_session::{Frame, Runtime, Sockets, StreamProfile};
 use screencapturekit::{
     cm::{CMSampleBufferExt, CMSampleBufferSCExt, SCFrameStatus},
@@ -98,6 +99,7 @@ struct Capture {
     rt: Arc<Runtime>,
     profile: StreamProfile,
     metal: Option<Mutex<MetalSubmitState>>,
+    prores: Option<Mutex<LiveProResEncoder>>,
 }
 
 impl SCStreamOutputTrait for Capture {
@@ -128,6 +130,30 @@ impl Capture {
         let height = usize::from(self.profile.height);
         let sid = self.rt.session.load(Ordering::Acquire);
         if sid == 0 {
+            return;
+        }
+
+        if let Some(ref prores_mutex) = self.prores {
+            if pixel.width() != width
+                || pixel.height() != height
+                || pixel.pixel_format() != u32::from_be_bytes(*b"l10r")
+            {
+                self.rt
+                    .fail("unexpected l10r capture dimensions/format for ProRes");
+                return;
+            }
+            let Ok(enc) = prores_mutex.lock() else {
+                return;
+            };
+            match enc.submit_frame(&pixel, sample, sid, at) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.rt.replaced.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    self.rt.fail(format!("ProRes HW submit failed: {err}"));
+                }
+            }
             return;
         }
 
@@ -290,6 +316,15 @@ fn capture_loop(
         None
     };
 
+    let prores = if profile.codec.is_prores() {
+        Some(Mutex::new(LiveProResEncoder::new(
+            rt.clone(),
+            profile.clone(),
+        )?))
+    } else {
+        None
+    };
+
     let content = SCShareableContent::get()?;
     let display = content
         .displays()
@@ -300,7 +335,7 @@ fn capture_loop(
         .with_display(&display)
         .with_excluding_windows(&[])
         .build()?;
-    let default_depth = if profile.codec == CodecMode::Block12bppV1 {
+    let default_depth = if profile.codec == CodecMode::Block12bppV1 || profile.codec.is_prores() {
         6u32
     } else {
         3u32
@@ -310,7 +345,7 @@ fn capture_loop(
         .and_then(|v| v.parse().ok())
         .unwrap_or(default_depth)
         .clamp(3, 8);
-    let sc_format = if profile.codec == CodecMode::Block12bppV1 {
+    let sc_format = if profile.codec == CodecMode::Block12bppV1 || profile.codec.is_prores() {
         PixelFormat::l10r
     } else {
         PixelFormat::BGRA
@@ -341,6 +376,7 @@ fn capture_loop(
             rt: rt.clone(),
             profile,
             metal,
+            prores,
         },
         SCStreamOutputType::Screen,
     )?;

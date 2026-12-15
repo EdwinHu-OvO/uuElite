@@ -126,6 +126,39 @@ impl StreamProfile {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn codec_prores(
+        name: &'static str,
+        codec: CodecMode,
+        width: u16,
+        height: u16,
+        fps_num: u16,
+        slices: u8,
+        max_packets_per_slice: u8,
+        default_pacing_mbps: u64,
+        slice_deadline_ms: u64,
+    ) -> Self {
+        let max_frame_bytes =
+            usize::from(slices) * usize::from(max_packets_per_slice) * MAX_PAYLOAD;
+        Self {
+            name,
+            codec,
+            pixel_format: PixelFormat::Argb2101010LePacked,
+            width,
+            height,
+            fps_num,
+            fps_den: 1,
+            slices,
+            slice_height_max: height.div_ceil(u16::from(slices)),
+            packets_per_slice: max_packets_per_slice,
+            total_packets: u64::from(slices) * u64::from(max_packets_per_slice),
+            frame_bytes: max_frame_bytes,
+            default_pacing_mbps,
+            slice_deadline_ms,
+            slice_geoms: Vec::new(),
+        }
+    }
+
     pub fn p4_1080p60_12bpp() -> Self {
         Self::codec_12bpp("1080p60-12bpp", 1920, 1080, 60, 16, 1400, 20)
     }
@@ -146,7 +179,63 @@ impl StreamProfile {
         Self::codec_12bpp("4k144-12bpp", 3840, 2160, 144, 32, 2050, 10)
     }
 
-    pub fn all_supported() -> [Self; 6] {
+    pub fn exp_4k144_prores422lt() -> Self {
+        Self::codec_prores(
+            "4k144-prores422lt",
+            CodecMode::ProRes422Lt,
+            3840,
+            2160,
+            144,
+            16,
+            32,
+            1400,
+            12,
+        )
+    }
+
+    pub fn exp_4k144_prores422() -> Self {
+        Self::codec_prores(
+            "4k144-prores422",
+            CodecMode::ProRes422,
+            3840,
+            2160,
+            144,
+            16,
+            40,
+            1600,
+            12,
+        )
+    }
+
+    pub fn exp_4k144_prores422hq() -> Self {
+        Self::codec_prores(
+            "4k144-prores422hq",
+            CodecMode::ProRes422Hq,
+            3840,
+            2160,
+            144,
+            16,
+            48,
+            1800,
+            12,
+        )
+    }
+
+    pub fn exp_4k144_prores4444() -> Self {
+        Self::codec_prores(
+            "4k144-prores4444",
+            CodecMode::ProRes4444,
+            3840,
+            2160,
+            144,
+            16,
+            64,
+            1950,
+            12,
+        )
+    }
+
+    pub fn all_supported() -> [Self; 10] {
         [
             Self::p2_1080p60_raw(),
             Self::p4_1080p60_12bpp(),
@@ -154,6 +243,10 @@ impl StreamProfile {
             Self::p4_4k60_12bpp(),
             Self::p4_4k120_12bpp(),
             Self::p4_4k144_12bpp(),
+            Self::exp_4k144_prores422lt(),
+            Self::exp_4k144_prores422(),
+            Self::exp_4k144_prores422hq(),
+            Self::exp_4k144_prores4444(),
         ]
     }
 
@@ -260,6 +353,7 @@ struct Latencies {
     present_call: VecDeque<f64>,
     gpu_encode: VecDeque<f64>,
     gpu_decode: VecDeque<f64>,
+    soft_decode: VecDeque<f64>,
 }
 
 fn sample(samples: &mut VecDeque<f64>, value: f64) {
@@ -405,9 +499,10 @@ impl Runtime {
     }
 
     pub fn recycle(&self, bytes: Vec<u8>) {
-        let target = self.active_profile().frame_bytes;
+        let profile = self.active_profile();
+        let target = profile.frame_bytes;
         let mut p = self.pool.lock().unwrap();
-        if p.len() < 4 && bytes.len() == target {
+        if p.len() < 4 && (bytes.len() == target || profile.codec.is_prores()) {
             p.push(bytes);
         }
     }
@@ -505,6 +600,90 @@ impl Runtime {
         Ok(())
     }
 
+    /// Packetize a variable-length compressed frame (e.g., ProRes) across `profile.slices`
+    /// transport slices on the encoder callback thread and publish into the capacity-1 TX mailbox.
+    pub fn publish_variable_frame(
+        &self,
+        profile: &StreamProfile,
+        session: u32,
+        at: Instant,
+        encoded_bytes: &[u8],
+        ranges: &mut Vec<(u8, u8, usize, usize)>,
+    ) -> Result<(), String> {
+        let slices = usize::from(profile.slices);
+        if encoded_bytes.len() < slices || encoded_bytes.len() > profile.frame_bytes {
+            return Err(format!(
+                "variable frame len {} out of bounds [{}..={}]",
+                encoded_bytes.len(),
+                slices,
+                profile.frame_bytes
+            ));
+        }
+        let max_slice_bytes = usize::from(profile.packets_per_slice) * MAX_PAYLOAD;
+        let base_chunk = encoded_bytes.len() / slices;
+        let extra = encoded_bytes.len() % slices;
+        if base_chunk + usize::from(extra > 0) > max_slice_bytes {
+            return Err(format!(
+                "variable frame slice len {} exceeds profile max slice {}",
+                base_chunk + usize::from(extra > 0),
+                max_slice_bytes
+            ));
+        }
+        let fid = self
+            .next_tx_fid
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let est_packets = encoded_bytes.len().div_ceil(MAX_PAYLOAD) + slices;
+        let cap = encoded_bytes.len() + est_packets * HEADER_LEN;
+        let mut packed = PackedFrameBuffer {
+            datagrams: self.take_packed_storage(cap),
+            ranges: std::mem::take(ranges),
+        };
+        packed.clear();
+        let now_us = self.start.elapsed().as_micros() as u64;
+        let mut offset = 0usize;
+        for s in 0..slices {
+            let len = base_chunk + usize::from(s < extra);
+            let slice = &encoded_bytes[offset..offset + len];
+            offset += len;
+            packetize_slice_into(
+                SliceMetadata {
+                    frame_id: fid,
+                    session_id: session,
+                    config_epoch: 1,
+                    slice_id: s as u8,
+                    now_us,
+                },
+                slice,
+                PacketizerConfig::default(),
+                &mut packed,
+            )
+            .map_err(|e| format!("packetize variable slice {s}: {e:?}"))?;
+        }
+        let stored = Arc::new(StoredFrame::from_packed_buffer(
+            fid,
+            packed.datagrams,
+            &packed.ranges,
+        ));
+        *ranges = packed.ranges;
+        let tx = ReadyTxFrame {
+            stored,
+            at,
+            session,
+        };
+        let old = {
+            let _lock = self.latest.lock().unwrap();
+            let old = self.latest_tx.lock().unwrap().replace(tx);
+            self.latest_ready.notify_one();
+            old
+        };
+        if let Some(old) = old {
+            self.replaced.fetch_add(1, Ordering::Relaxed);
+            self.recycle_stored_frame(old.stored);
+        }
+        Ok(())
+    }
+
     pub fn take_tx(&self) -> Option<ReadyTxFrame> {
         self.latest_tx.lock().unwrap().take()
     }
@@ -537,6 +716,10 @@ impl Runtime {
 
     pub fn record_gpu_decode_ms(&self, ms: f64) {
         sample(&mut self.latencies.lock().unwrap().gpu_decode, ms);
+    }
+
+    pub fn record_soft_decode_ms(&self, ms: f64) {
+        sample(&mut self.latencies.lock().unwrap().soft_decode, ms);
     }
 
     pub fn publish(&self, frame: Frame) {
@@ -630,7 +813,15 @@ impl Runtime {
     }
 
     pub fn snapshot(&self) -> serde_json::Value {
-        let (capture_copy, capture_send, receive_upload, present_call, gpu_encode, gpu_decode) = {
+        let (
+            capture_copy,
+            capture_send,
+            receive_upload,
+            present_call,
+            gpu_encode,
+            gpu_decode,
+            soft_decode,
+        ) = {
             let l = self.latencies.lock().unwrap();
             (
                 copy_deque(&l.capture_copy),
@@ -639,6 +830,7 @@ impl Runtime {
                 copy_deque(&l.present_call),
                 copy_deque(&l.gpu_encode),
                 copy_deque(&l.gpu_decode),
+                copy_deque(&l.soft_decode),
             )
         };
         let (state, last_error, log_path, profile_name) = {
@@ -684,6 +876,7 @@ impl Runtime {
             "present_call_ms": distribution(present_call),
             "gpu_encode_ms": distribution(gpu_encode),
             "gpu_decode_ms": distribution(gpu_decode),
+            "soft_decode_ms": distribution(soft_decode),
         })
     }
 }
@@ -764,6 +957,19 @@ fn valid_video_packet_for(p: PacketRef<'_>, session: u32, profile: &StreamProfil
     {
         return false;
     }
+    if profile.codec.is_prores() {
+        if h.slice_pkt_count == 0
+            || h.slice_pkt_count > profile.packets_per_slice
+            || h.pkt_idx >= h.slice_pkt_count
+        {
+            return false;
+        }
+        return if h.pkt_idx + 1 < h.slice_pkt_count {
+            p.payload.len() == MAX_PAYLOAD
+        } else {
+            !p.payload.is_empty() && p.payload.len() <= MAX_PAYLOAD
+        };
+    }
     let slice_bytes = profile.slice_bytes(h.slice_id);
     let expected_pkts = profile.slice_packets(h.slice_id);
     if h.slice_pkt_count != expected_pkts || h.pkt_idx >= expected_pkts {
@@ -784,7 +990,7 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
     let profile = runtime.active_profile();
     let expected_hello = profile.to_hello();
     let staleness_limit = profile.frame_staleness_limit();
-    let use_prepacked_tx = profile.codec == CodecMode::Block12bppV1;
+    let use_prepacked_tx = profile.codec == CodecMode::Block12bppV1 || profile.codec.is_prores();
 
     let start = Instant::now();
     let mut sid = 0;
@@ -967,7 +1173,12 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
                 )?;
             }
         }
-        if packets == profile.total_packets {
+        let expected_tx_packets = if profile.codec.is_prores() {
+            stored.packets.len() as u64
+        } else {
+            profile.total_packets
+        };
+        if packets == expected_tx_packets {
             runtime.frames.fetch_add(1, Ordering::Relaxed);
             sample(
                 &mut runtime.latencies.lock().unwrap().capture_send,
@@ -1031,7 +1242,12 @@ fn sender_control(
                 rt.connected.store(false, Ordering::Release);
             }
             MessageType::Nack => {
-                let Ok(mut nack) = NackPayload::decode(p.payload, profile.packets_per_slice) else {
+                let nack_res = if profile.codec.is_prores() {
+                    NackPayload::decode_up_to(p.payload, profile.packets_per_slice)
+                } else {
+                    NackPayload::decode(p.payload, profile.packets_per_slice)
+                };
+                let Ok(mut nack) = nack_res else {
                     continue;
                 };
                 if nack.slice_id >= profile.slices {
@@ -1207,7 +1423,12 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
                         } else if let ReceiveEvent::FrameComplete { frame_id, payload } =
                             r.on_packet(packet, arrival)
                         {
-                            if payload.len() == active_profile.frame_bytes
+                            let valid_len = if active_profile.codec.is_prores() {
+                                !payload.is_empty() && payload.len() <= active_profile.frame_bytes
+                            } else {
+                                payload.len() == active_profile.frame_bytes
+                            };
+                            if valid_len
                                 && last_complete
                                     .is_none_or(|old| stream_core::is_newer(frame_id, old))
                             {
