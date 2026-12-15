@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/stream-codec",
     "crates/stream-core",
     "crates/stream-protocol",
     "tools/network/poc-udp-runner",

@@ -1,0 +1,9 @@
+[package]
+name = "stream-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-independent CPU reference oracle for uuElite Block12bppV1 codec"
+
+[lints]
+workspace = true

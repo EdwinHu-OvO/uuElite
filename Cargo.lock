@@ -2590,11 +2590,15 @@ version = "0.1.0"
 dependencies = [
  "apple-cf",
  "libc",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
  "poc-control",
  "poc-session",
  "screencapturekit",
  "serde_json",
  "socket2 0.5.10",
+ "stream-codec",
 ]
 
 [[package]]
@@ -4346,6 +4350,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "stream-codec"
+version = "0.1.0"
+
+[[package]]
 name = "stream-core"
 version = "0.1.0"
 dependencies = [
@@ -5524,6 +5532,7 @@ dependencies = [
  "poc-session",
  "serde_json",
  "socket2 0.5.10",
+ "stream-codec",
  "windows 0.62.2",
  "windows-sys 0.52.0",
 ]
