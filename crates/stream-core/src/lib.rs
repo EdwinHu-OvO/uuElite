@@ -827,8 +827,13 @@ impl Receiver {
             let pkts_per_slice = usize::from(self.config.expected_packets_per_slice);
             for (s_idx, s) in slot.slices.iter().enumerate() {
                 let slice_base = s_idx * pkts_per_slice;
-                for p_idx in 0..usize::from(s.packet_count) {
-                    let len = usize::from(s.packet_lens[p_idx]);
+                for (p_idx, &packet_len) in s
+                    .packet_lens
+                    .iter()
+                    .take(usize::from(s.packet_count))
+                    .enumerate()
+                {
+                    let len = usize::from(packet_len);
                     let start = (slice_base + p_idx) * self.slot_stride;
                     frame_payload.extend_from_slice(&slot.staging[start..start + len]);
                 }
