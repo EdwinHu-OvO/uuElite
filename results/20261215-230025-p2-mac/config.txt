@@ -1,0 +1,1 @@
+seconds=30 pacing_MBps=1400 faults=0 profile=4k144-prores422lt

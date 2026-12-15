@@ -1,0 +1,37 @@
+[
+    {
+        "profile":  "4k144-prores422lt",
+        "pacing":  1400,
+        "threads":  12,
+        "win_dir":  "D:\\Projects\\uuElite\\results\\20261215-230147-p2-windows",
+        "mac_dir":  "d:\\Projects\\uuElite\\results\\20261215-230150-p2-mac"
+    },
+    {
+        "profile":  "4k144-prores422",
+        "pacing":  1600,
+        "threads":  12,
+        "win_dir":  "D:\\Projects\\uuElite\\results\\20261215-230226-p2-windows",
+        "mac_dir":  "d:\\Projects\\uuElite\\results\\20261215-230229-p2-mac"
+    },
+    {
+        "profile":  "4k144-prores422hq",
+        "pacing":  1800,
+        "threads":  16,
+        "win_dir":  "D:\\Projects\\uuElite\\results\\20261215-230303-p2-windows",
+        "mac_dir":  "d:\\Projects\\uuElite\\results\\20261215-230306-p2-mac"
+    },
+    {
+        "profile":  "4k144-prores4444",
+        "pacing":  1950,
+        "threads":  16,
+        "win_dir":  "D:\\Projects\\uuElite\\results\\20261215-230340-p2-windows",
+        "mac_dir":  "d:\\Projects\\uuElite\\results\\20261215-230343-p2-mac"
+    },
+    {
+        "profile":  "4k144-prores4444",
+        "pacing":  1950,
+        "threads":  24,
+        "win_dir":  "D:\\Projects\\uuElite\\results\\20261215-230417-p2-windows",
+        "mac_dir":  "d:\\Projects\\uuElite\\results\\20261215-230420-p2-mac"
+    }
+]
