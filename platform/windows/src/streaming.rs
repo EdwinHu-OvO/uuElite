@@ -100,7 +100,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => {
                     net_rt.clear();
                     net_rt.fail(e);
-                    net_rt.quit.store(true, Ordering::Relaxed);
+                    net_rt.request_quit();
                     break;
                 }
             }
@@ -112,7 +112,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(e) = super::present::stream(render_rt.clone()) {
             render_rt.fail(e);
         }
-        render_rt.quit.store(true, Ordering::Relaxed);
+        render_rt.request_quit();
         render_rt.workers.fetch_sub(1, Ordering::Relaxed);
     });
     let seconds = std::env::var("UUELITE_SECONDS")
@@ -124,7 +124,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         rt.clone(),
         "Windows receiver · separate D3D12 video window".into(),
     );
-    rt.quit.store(true, Ordering::Relaxed);
+    rt.request_quit();
     network.join().map_err(|_| "receiver panicked")?;
     render.join().map_err(|_| "renderer panicked")?;
     report.join().map_err(|_| "reporter panicked")?;

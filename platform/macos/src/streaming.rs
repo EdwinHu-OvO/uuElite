@@ -45,7 +45,7 @@ impl SCStreamOutputTrait for Capture {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.copy(sample, kind)));
         if result.is_err() {
             self.rt.fail("capture callback panic");
-            self.rt.quit.store(true, Ordering::Relaxed);
+            self.rt.request_quit();
         }
     }
 }
@@ -87,9 +87,14 @@ impl Capture {
         if bytes.len() != FRAME_BYTES {
             bytes.resize(FRAME_BYTES, 0);
         }
-        for y in 0..HEIGHT {
-            bytes[y * WIDTH * 4..(y + 1) * WIDTH * 4]
-                .copy_from_slice(&data[y * stride..y * stride + WIDTH * 4]);
+        let row_bytes = WIDTH * 4;
+        if stride == row_bytes {
+            bytes[..FRAME_BYTES].copy_from_slice(&data[..FRAME_BYTES]);
+        } else {
+            for y in 0..HEIGHT {
+                bytes[y * row_bytes..(y + 1) * row_bytes]
+                    .copy_from_slice(&data[y * stride..y * stride + row_bytes]);
+            }
         }
         self.rt.captured.fetch_add(1, Ordering::Relaxed);
         self.rt.record_capture(at);
@@ -189,7 +194,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => {
                     net_rt.clear();
                     net_rt.fail(e);
-                    net_rt.quit.store(true, Ordering::Relaxed);
+                    net_rt.request_quit();
                     break;
                 }
             }
@@ -200,7 +205,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let capture = std::thread::spawn(move || {
         if let Err(e) = capture_loop(cap_rt.clone()) {
             cap_rt.fail(e);
-            cap_rt.quit.store(true, Ordering::Relaxed);
+            cap_rt.request_quit();
         }
         cap_rt.workers.fetch_sub(1, Ordering::Relaxed);
     });
@@ -213,7 +218,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         rt.clone(),
         "macOS sender · ScreenCaptureKit BGRA 1080p60".into(),
     );
-    rt.quit.store(true, Ordering::Relaxed);
+    rt.request_quit();
     network.join().map_err(|_| "sender thread panicked")?;
     capture.join().map_err(|_| "capture thread panicked")?;
     report.join().map_err(|_| "reporter panicked")?;

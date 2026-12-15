@@ -694,6 +694,10 @@ impl Receiver {
                 return ReceiveEvent::Ignored;
             }
         };
+        self.on_packet(packet, now)
+    }
+    /// Process an already-decoded packet without decoding its header a second time.
+    pub fn on_packet(&mut self, packet: PacketRef<'_>, now: Instant) -> ReceiveEvent {
         let header = packet.header;
         if header.msg_type != MessageType::VideoData
             || header.pkt_idx >= header.slice_pkt_count

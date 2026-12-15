@@ -5,7 +5,7 @@ use std::{
     net::UdpSocket,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -25,6 +25,7 @@ pub const SLICE_BYTES: usize = WIDTH * 36 * 4;
 pub const SLICES: u8 = 30;
 pub const PACKETS: u8 = 18;
 pub const MAX_UDP: usize = 15972;
+pub const DEFAULT_PACING_MBPS: u64 = 1400;
 const TIMEOUT: Duration = Duration::from_secs(1);
 
 pub fn profile() -> HelloPayload {
@@ -52,20 +53,13 @@ pub struct Frame {
 }
 
 #[derive(Default)]
-pub struct Metrics {
-    pub state: String,
-    pub frames: u64,
-    pub bytes: u64,
-    pub packets: u64,
-    pub nacks: u64,
-    pub requested: u64,
-    pub recovered: u64,
-    pub retransmitted: u64,
-    pub expired: u64,
-    pub injected: u64,
-    pub sessions: u64,
-    pub errors: u64,
-    pub last_error: String,
+struct Status {
+    state: String,
+    last_error: String,
+}
+
+#[derive(Default)]
+struct Latencies {
     capture_copy: VecDeque<f64>,
     capture_send: VecDeque<f64>,
     receive_upload: VecDeque<f64>,
@@ -78,12 +72,20 @@ fn sample(samples: &mut VecDeque<f64>, value: f64) {
     }
     samples.push_back(value);
 }
-fn distribution(samples: &VecDeque<f64>) -> serde_json::Value {
-    let mut v: Vec<_> = samples.iter().copied().collect();
-    v.sort_by(f64::total_cmp);
+
+fn copy_deque(samples: &VecDeque<f64>) -> Vec<f64> {
+    let mut v = Vec::with_capacity(samples.len());
+    let (a, b) = samples.as_slices();
+    v.extend_from_slice(a);
+    v.extend_from_slice(b);
+    v
+}
+
+fn distribution(mut v: Vec<f64>) -> serde_json::Value {
     if v.is_empty() {
         return serde_json::Value::Null;
     }
+    v.sort_by(f64::total_cmp);
     let p = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
     serde_json::json!({"n":v.len(),"p50":p(0.5),"p95":p(0.95),"p99":p(0.99),"max":p(1.0)})
 }
@@ -100,11 +102,25 @@ pub struct Runtime {
     pub cleared: AtomicU64,
     pub workers: AtomicU64,
     pub blackout: AtomicBool,
-    pub metrics: Mutex<Metrics>,
+    pub frames: AtomicU64,
+    pub bytes: AtomicU64,
+    pub packets: AtomicU64,
+    pub nacks: AtomicU64,
+    pub requested: AtomicU64,
+    pub recovered: AtomicU64,
+    pub retransmitted: AtomicU64,
+    pub expired: AtomicU64,
+    pub injected: AtomicU64,
+    pub sessions: AtomicU64,
+    pub errors: AtomicU64,
+    status: Mutex<Status>,
+    latencies: Mutex<Latencies>,
     latest: Mutex<Option<Frame>>,
+    latest_ready: Condvar,
     pool: Mutex<Vec<Vec<u8>>>,
     start: Instant,
 }
+
 impl Runtime {
     pub fn new(enabled: bool) -> Arc<Self> {
         Arc::new(Self {
@@ -119,11 +135,36 @@ impl Runtime {
             cleared: AtomicU64::new(0),
             workers: AtomicU64::new(3),
             blackout: AtomicBool::new(false),
-            metrics: Mutex::new(Metrics::default()),
+            frames: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            packets: AtomicU64::new(0),
+            nacks: AtomicU64::new(0),
+            requested: AtomicU64::new(0),
+            recovered: AtomicU64::new(0),
+            retransmitted: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
+            injected: AtomicU64::new(0),
+            sessions: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            status: Mutex::new(Status::default()),
+            latencies: Mutex::new(Latencies::default()),
             latest: Mutex::new(None),
+            latest_ready: Condvar::new(),
             pool: Mutex::new(Vec::with_capacity(3)),
             start: Instant::now(),
         })
+    }
+    pub fn request_quit(&self) {
+        self.quit.store(true, Ordering::Release);
+        self.notify_waiters();
+    }
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+        self.notify_waiters();
+    }
+    pub fn notify_waiters(&self) {
+        let _guard = self.latest.lock().unwrap();
+        self.latest_ready.notify_all();
     }
     pub fn buffer(&self) -> Vec<u8> {
         self.pool
@@ -137,7 +178,7 @@ impl Runtime {
     }
     pub fn record_capture(&self, at: Instant) {
         sample(
-            &mut self.metrics.lock().unwrap().capture_copy,
+            &mut self.latencies.lock().unwrap().capture_copy,
             at.elapsed().as_secs_f64() * 1000.0,
         );
     }
@@ -148,7 +189,12 @@ impl Runtime {
         }
     }
     pub fn publish(&self, frame: Frame) {
-        let old = self.latest.lock().unwrap().replace(frame);
+        let old = {
+            let mut slot = self.latest.lock().unwrap();
+            let old = slot.replace(frame);
+            self.latest_ready.notify_one();
+            old
+        };
         if let Some(old) = old {
             self.replaced.fetch_add(1, Ordering::Relaxed);
             self.recycle(old.bytes);
@@ -157,37 +203,105 @@ impl Runtime {
     pub fn take(&self) -> Option<Frame> {
         self.latest.lock().unwrap().take()
     }
+    /// Pop the latest frame immediately, or block on the mailbox condvar until a frame
+    /// arrives, a state change wakes waiters, or `timeout` elapses.
+    pub fn take_wait(&self, timeout: Duration) -> Option<Frame> {
+        let mut slot = self.latest.lock().unwrap();
+        if let Some(frame) = slot.take() {
+            return Some(frame);
+        }
+        if self.quit.load(Ordering::Acquire) {
+            return None;
+        }
+        let (mut slot, _) = self.latest_ready.wait_timeout(slot, timeout).unwrap();
+        slot.take()
+    }
+    /// Wait for a mailbox or state-change notification without consuming a queued frame.
+    pub fn wait_wakeup(&self, timeout: Duration) {
+        let slot = self.latest.lock().unwrap();
+        if self.quit.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.latest_ready.wait_timeout(slot, timeout).unwrap();
+    }
     pub fn clear(&self) {
-        if let Some(f) = self.take() {
+        let old = {
+            let mut slot = self.latest.lock().unwrap();
+            let old = slot.take();
+            self.connected.store(false, Ordering::Release);
+            self.session.store(0, Ordering::Release);
+            self.latest_ready.notify_all();
+            old
+        };
+        if let Some(f) = old {
             self.recycle(f.bytes);
         }
-        self.connected.store(false, Ordering::Release);
-        self.session.store(0, Ordering::Release);
     }
     pub fn fail(&self, error: impl ToString) {
-        let mut m = self.metrics.lock().unwrap();
-        m.errors += 1;
-        m.last_error = error.to_string();
-        m.state = "Error".into();
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        let mut s = self.status.lock().unwrap();
+        s.last_error = error.to_string();
+        s.state = "Error".into();
     }
     pub fn state(&self, value: &str) {
-        self.metrics.lock().unwrap().state = value.into();
+        self.status.lock().unwrap().state = value.into();
     }
     pub fn record_present(&self, received: Instant, uploaded: Instant, presented: Instant) {
         self.presented.fetch_add(1, Ordering::Relaxed);
-        let mut m = self.metrics.lock().unwrap();
+        let mut l = self.latencies.lock().unwrap();
         sample(
-            &mut m.receive_upload,
+            &mut l.receive_upload,
             uploaded.saturating_duration_since(received).as_secs_f64() * 1000.0,
         );
         sample(
-            &mut m.present_call,
+            &mut l.present_call,
             presented.duration_since(uploaded).as_secs_f64() * 1000.0,
         );
     }
     pub fn snapshot(&self) -> serde_json::Value {
-        let m = self.metrics.lock().unwrap();
-        serde_json::json!({"schema":1,"elapsed_s":self.start.elapsed().as_secs_f64(),"state":m.state,"enabled":self.enabled.load(Ordering::Relaxed),"connected":self.connected.load(Ordering::Relaxed),"session":self.session.load(Ordering::Relaxed),"captured":self.captured.load(Ordering::Relaxed),"frames":m.frames,"presented":self.presented.load(Ordering::Relaxed),"bytes":m.bytes,"packets":m.packets,"nacks":m.nacks,"requested":m.requested,"recovered":m.recovered,"retransmitted":m.retransmitted,"expired":m.expired,"injected":m.injected,"sessions":m.sessions,"replaced":self.replaced.load(Ordering::Relaxed),"cleared":self.cleared.load(Ordering::Relaxed),"errors":m.errors,"last_error":m.last_error,"latency_window":"last 4096 frames","capture_copy_ms":distribution(&m.capture_copy),"callback_to_send_ms":distribution(&m.capture_send),"receive_to_upload_ms":distribution(&m.receive_upload),"present_call_ms":distribution(&m.present_call)})
+        // Hold each mutex only long enough to copy slices/strings; sort and format lock-free.
+        let (capture_copy, capture_send, receive_upload, present_call) = {
+            let l = self.latencies.lock().unwrap();
+            (
+                copy_deque(&l.capture_copy),
+                copy_deque(&l.capture_send),
+                copy_deque(&l.receive_upload),
+                copy_deque(&l.present_call),
+            )
+        };
+        let (state, last_error) = {
+            let s = self.status.lock().unwrap();
+            (s.state.clone(), s.last_error.clone())
+        };
+        serde_json::json!({
+            "schema": 1,
+            "elapsed_s": self.start.elapsed().as_secs_f64(),
+            "state": state,
+            "enabled": self.enabled.load(Ordering::Relaxed),
+            "connected": self.connected.load(Ordering::Relaxed),
+            "session": self.session.load(Ordering::Relaxed),
+            "captured": self.captured.load(Ordering::Relaxed),
+            "frames": self.frames.load(Ordering::Relaxed),
+            "presented": self.presented.load(Ordering::Relaxed),
+            "bytes": self.bytes.load(Ordering::Relaxed),
+            "packets": self.packets.load(Ordering::Relaxed),
+            "nacks": self.nacks.load(Ordering::Relaxed),
+            "requested": self.requested.load(Ordering::Relaxed),
+            "recovered": self.recovered.load(Ordering::Relaxed),
+            "retransmitted": self.retransmitted.load(Ordering::Relaxed),
+            "expired": self.expired.load(Ordering::Relaxed),
+            "injected": self.injected.load(Ordering::Relaxed),
+            "sessions": self.sessions.load(Ordering::Relaxed),
+            "replaced": self.replaced.load(Ordering::Relaxed),
+            "cleared": self.cleared.load(Ordering::Relaxed),
+            "errors": self.errors.load(Ordering::Relaxed),
+            "last_error": last_error,
+            "latency_window": "last 4096 frames",
+            "capture_copy_ms": distribution(capture_copy),
+            "callback_to_send_ms": distribution(capture_send),
+            "receive_to_upload_ms": distribution(receive_upload),
+            "present_call_ms": distribution(present_call),
+        })
     }
 }
 
@@ -195,6 +309,7 @@ pub struct Sockets {
     pub video: UdpSocket,
     pub control: UdpSocket,
 }
+
 fn transient(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -208,45 +323,62 @@ fn transient(e: &io::Error) -> bool {
             | io::ErrorKind::HostUnreachable
     )
 }
+
 fn send(socket: &UdpSocket, bytes: &[u8]) -> io::Result<usize> {
     match socket.send(bytes) {
         Err(e) if transient(&e) => Ok(0),
         result => result,
     }
 }
-fn message(kind: MessageType, session: u32, payload: &[u8]) -> Vec<u8> {
-    let mut b = vec![0; HEADER_LEN + payload.len()];
-    let mut h = PacketHeader::new(kind, payload.len()).unwrap();
+
+fn encode_empty(kind: MessageType, session: u32) -> [u8; HEADER_LEN] {
+    let mut b = [0u8; HEADER_LEN];
+    let mut h = PacketHeader::new(kind, 0).unwrap();
     h.session_id = session;
     h.config_epoch = 1;
     h.encode(&mut b).unwrap();
-    b[HEADER_LEN..].copy_from_slice(payload);
     b
 }
-fn hello(kind: MessageType, session: u32) -> Vec<u8> {
-    let mut p = [0; HELLO_LEN];
-    profile().encode(&mut p).unwrap();
-    message(kind, session, &p)
+
+fn encode_hello(kind: MessageType, session: u32) -> [u8; HEADER_LEN + HELLO_LEN] {
+    let mut b = [0u8; HEADER_LEN + HELLO_LEN];
+    let mut h = PacketHeader::new(kind, HELLO_LEN).unwrap();
+    h.session_id = session;
+    h.config_epoch = 1;
+    h.encode(&mut b).unwrap();
+    profile().encode(&mut b[HEADER_LEN..]).unwrap();
+    b
 }
+
+fn encode_nack(session: u32, nack: NackPayload) -> [u8; HEADER_LEN + NACK_LEN] {
+    let mut b = [0u8; HEADER_LEN + NACK_LEN];
+    let mut h = PacketHeader::new(MessageType::Nack, NACK_LEN).unwrap();
+    h.session_id = session;
+    h.config_epoch = 1;
+    h.encode(&mut b).unwrap();
+    nack.encode(&mut b[HEADER_LEN..]).unwrap();
+    b
+}
+
 fn valid_hello(p: PacketRef<'_>) -> bool {
     p.header.session_id != 0
         && p.header.config_epoch == 1
         && HelloPayload::decode(p.payload).is_ok_and(|v| v == profile())
 }
-fn valid_video(bytes: &[u8], session: u32) -> bool {
-    PacketRef::decode(bytes).is_ok_and(|p| {
-        let h = p.header;
-        h.msg_type == MessageType::VideoData
-            && h.session_id == session
-            && h.config_epoch == 1
-            && h.slice_id < SLICES
-            && h.slice_pkt_count == PACKETS
-            && h.pkt_idx < PACKETS
-            && p.payload.len()
-                == (SLICE_BYTES - usize::from(h.pkt_idx) * (MAX_UDP - HEADER_LEN))
-                    .min(MAX_UDP - HEADER_LEN)
-    })
+
+fn valid_video_packet(p: PacketRef<'_>, session: u32) -> bool {
+    let h = p.header;
+    h.msg_type == MessageType::VideoData
+        && h.session_id == session
+        && h.config_epoch == 1
+        && h.slice_id < SLICES
+        && h.slice_pkt_count == PACKETS
+        && h.pkt_idx < PACKETS
+        && p.payload.len()
+            == (SLICE_BYTES - usize::from(h.pkt_idx) * (MAX_UDP - HEADER_LEN))
+                .min(MAX_UDP - HEADER_LEN)
 }
+
 fn new_session() -> io::Result<u32> {
     let mut b = [0; 4];
     getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
@@ -269,16 +401,16 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
         std::env::var("UUELITE_PACING_MBPS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(800)
+            .unwrap_or(DEFAULT_PACING_MBPS)
             .clamp(500, 1800)
             * 1_000_000,
         20,
     );
     let mut packed_pool = Vec::<Vec<u8>>::with_capacity(4);
     let mut ranges = Vec::with_capacity(usize::from(SLICES) * usize::from(PACKETS));
-    while !runtime.quit.load(Ordering::Relaxed) {
+    while !runtime.quit.load(Ordering::Acquire) {
         let now = Instant::now();
-        let enabled = runtime.enabled.load(Ordering::Relaxed);
+        let enabled = runtime.enabled.load(Ordering::Acquire);
         let next_generation = runtime.reconnect.load(Ordering::Relaxed);
         if sid != 0
             && (!enabled
@@ -287,7 +419,7 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
         {
             let _ = sockets
                 .control
-                .send(&message(MessageType::Goodbye, sid, &[]));
+                .send(&encode_empty(MessageType::Goodbye, sid));
             sid = 0;
             runtime.clear();
             ring = SendRing::new();
@@ -308,13 +440,13 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
         if !runtime.connected.load(Ordering::Acquire)
             && now.duration_since(last_hello) > Duration::from_millis(200)
         {
-            send(&sockets.control, &hello(MessageType::Hello, sid))?;
+            send(&sockets.control, &encode_hello(MessageType::Hello, sid))?;
             last_hello = now;
         }
         if now.duration_since(last_beat) > Duration::from_millis(250) {
             let _ = sockets
                 .control
-                .send(&message(MessageType::Heartbeat, sid, &[]));
+                .send(&encode_empty(MessageType::Heartbeat, sid));
             last_beat = now;
         }
         sender_control(
@@ -325,6 +457,7 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
             &ring,
             &mut sent_masks,
             &mut last_peer,
+            &mut pacer,
         )?;
         if !runtime.connected.load(Ordering::Acquire) {
             if let Some(f) = runtime.take() {
@@ -333,8 +466,7 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        let Some(frame) = runtime.take() else {
-            std::thread::sleep(Duration::from_micros(100));
+        let Some(frame) = runtime.take_wait(Duration::from_millis(1)) else {
             continue;
         };
         if frame.session != sid
@@ -344,6 +476,7 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
             runtime.recycle(frame.bytes);
             continue;
         }
+        let frame_at = frame.at;
         fid = fid.wrapping_add(1);
         let mut packed = PackedFrameBuffer {
             datagrams: packed_pool
@@ -352,6 +485,7 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
             ranges,
         };
         packed.clear();
+        let now_us = start.elapsed().as_micros() as u64;
         for (i, slice) in frame.bytes.chunks(SLICE_BYTES).enumerate() {
             packetize_slice_into(
                 SliceMetadata {
@@ -359,7 +493,7 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
                     session_id: sid,
                     config_epoch: 1,
                     slice_id: i as u8,
-                    now_us: start.elapsed().as_micros() as u64,
+                    now_us,
                 },
                 slice,
                 PacketizerConfig::default(),
@@ -367,6 +501,8 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
             )
             .map_err(|e| io::Error::other(format!("packetize: {e:?}")))?;
         }
+        // Return the raw BGRA buffer to the capture pool immediately before paced transmission.
+        runtime.recycle(frame.bytes);
         let stored = Arc::new(StoredFrame::from_packed_buffer(
             fid,
             packed.datagrams,
@@ -409,34 +545,31 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
                     &ring,
                     &mut sent_masks,
                     &mut last_peer,
+                    &mut pacer,
                 )?;
             }
         }
-        {
-            let mut m = runtime.metrics.lock().unwrap();
-            // A stop/route error can interrupt a frame. Count only fully sent
-            // frames; byte/packet counters still include the partial attempt.
-            m.frames += u64::from(packets == u64::from(SLICES) * u64::from(PACKETS));
-            m.bytes += bytes;
-            m.packets += packets;
-            if packets == u64::from(SLICES) * u64::from(PACKETS) {
-                sample(
-                    &mut m.capture_send,
-                    frame.at.elapsed().as_secs_f64() * 1000.0,
-                );
-            }
+        let full_frame = packets == u64::from(SLICES) * u64::from(PACKETS);
+        if full_frame {
+            runtime.frames.fetch_add(1, Ordering::Relaxed);
+            sample(
+                &mut runtime.latencies.lock().unwrap().capture_send,
+                frame_at.elapsed().as_secs_f64() * 1000.0,
+            );
         }
-        runtime.recycle(frame.bytes);
+        runtime.bytes.fetch_add(bytes, Ordering::Relaxed);
+        runtime.packets.fetch_add(packets, Ordering::Relaxed);
     }
     if sid != 0 {
         let _ = sockets
             .control
-            .send(&message(MessageType::Goodbye, sid, &[]));
+            .send(&encode_empty(MessageType::Goodbye, sid));
     }
     runtime.clear();
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sender_control(
     rt: &Runtime,
     s: &Sockets,
@@ -445,6 +578,7 @@ fn sender_control(
     ring: &SendRing,
     masks: &mut VecDeque<(u32, [u64; 30], Instant)>,
     last: &mut Instant,
+    pacer: &mut Pacer,
 ) -> io::Result<()> {
     for _ in 0..64 {
         let n = match s.control.recv(b) {
@@ -463,9 +597,8 @@ fn sender_control(
                 *last = Instant::now();
                 if !rt.connected.swap(true, Ordering::AcqRel) {
                     rt.session.store(sid, Ordering::Release);
-                    let mut m = rt.metrics.lock().unwrap();
-                    m.sessions += 1;
-                    m.state = "Streaming".into();
+                    rt.sessions.fetch_add(1, Ordering::Relaxed);
+                    rt.state("Streaming");
                 }
             }
             MessageType::Heartbeat if p.payload.is_empty() => {
@@ -492,15 +625,20 @@ fn sender_control(
                 nack.missing_mask &= !mask[usize::from(nack.slice_id)];
                 mask[usize::from(nack.slice_id)] |= nack.missing_mask;
                 let packets = ring.retransmit(nack);
-                let mut bytes = 0;
+                let mut bytes = 0u64;
                 for packet in &packets {
+                    let decision = pacer.schedule(Instant::now(), packet.len());
+                    while Instant::now() < decision.send_at {
+                        std::hint::spin_loop();
+                    }
                     bytes += send(&s.video, packet)? as u64;
                 }
-                let mut m = rt.metrics.lock().unwrap();
-                m.nacks += 1;
-                m.retransmitted += packets.len() as u64;
-                m.requested += nack.missing_mask.count_ones() as u64;
-                m.bytes += bytes;
+                rt.nacks.fetch_add(1, Ordering::Relaxed);
+                rt.retransmitted
+                    .fetch_add(packets.len() as u64, Ordering::Relaxed);
+                rt.requested
+                    .fetch_add(u64::from(nack.missing_mask.count_ones()), Ordering::Relaxed);
+                rt.bytes.fetch_add(bytes, Ordering::Relaxed);
             }
             _ => {}
         }
@@ -515,6 +653,7 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
     let mut assembly: Option<Receiver> = None;
     let mut last = Instant::now();
     let mut beat = last - TIMEOUT;
+    let mut now = last;
     let mut generation = rt.reconnect.load(Ordering::Relaxed);
     let mut buffer = vec![0; MAX_UDP + 1];
     let mut control = [0; MAX_UDP];
@@ -523,12 +662,11 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
     let mut last_complete = None;
     let mut previous_stats = stream_core::ReceiverStats::default();
     rt.state("Waiting for sender");
-    while !rt.quit.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        let enabled = rt.enabled.load(Ordering::Relaxed);
+    while !rt.quit.load(Ordering::Acquire) {
+        let enabled = rt.enabled.load(Ordering::Acquire);
         let next = rt.reconnect.load(Ordering::Relaxed);
         if sid != 0 && (!enabled || generation != next || now.duration_since(last) > TIMEOUT) {
-            let _ = s.control.send(&message(MessageType::Goodbye, sid, &[]));
+            let _ = s.control.send(&encode_empty(MessageType::Goodbye, sid));
             sid = 0;
             assembly = None;
             last_complete = None;
@@ -545,6 +683,7 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
                     break;
                 }
             }
+            now = Instant::now();
             continue;
         }
         if rt.blackout.load(Ordering::Relaxed) {
@@ -554,6 +693,7 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
                     break;
                 }
             }
+            now = Instant::now();
             continue;
         }
         if count.is_multiple_of(32) || sid == 0 {
@@ -586,12 +726,12 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
                         previous_stats = stream_core::ReceiverStats::default();
                         rt.session.store(sid, Ordering::Release);
                         rt.connected.store(true, Ordering::Release);
-                        let mut m = rt.metrics.lock().unwrap();
-                        m.sessions += 1;
-                        m.state = "Streaming".into();
+                        rt.sessions.fetch_add(1, Ordering::Relaxed);
+                        rt.state("Streaming");
+                        rt.notify_waiters();
                     }
                     last = now;
-                    send(&s.control, &hello(MessageType::HelloAck, sid))?;
+                    send(&s.control, &encode_hello(MessageType::HelloAck, sid))?;
                 } else if sid != 0
                     && p.header.session_id == sid
                     && p.header.config_epoch == 1
@@ -606,7 +746,7 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
             }
         }
         if sid != 0 && now.duration_since(beat) > Duration::from_millis(250) {
-            let _ = s.control.send(&message(MessageType::Heartbeat, sid, &[]));
+            let _ = s.control.send(&encode_empty(MessageType::Heartbeat, sid));
             beat = now;
         }
         let n = match s.video.recv(&mut buffer) {
@@ -615,63 +755,73 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
             Err(e) => return Err(e),
         };
         let arrival = Instant::now();
+        now = arrival;
         count += 1;
         if let Some(ref mut r) = assembly {
             if let Some(bytes) = rt.recycled() {
                 r.recycle_frame_buffer(bytes);
             }
-            if n > 0 && valid_video(&buffer[..n], sid) {
-                random ^= random << 13;
-                random ^= random >> 7;
-                random ^= random << 17;
-                let mut m = rt.metrics.lock().unwrap();
-                m.bytes += n as u64;
-                m.packets += 1;
-                let drop_packet = random % 1000 < drop_permille;
-                if drop_packet {
-                    m.injected += 1;
-                }
-                drop(m);
-                if !drop_packet {
-                    if let ReceiveEvent::FrameComplete { frame_id, payload } =
-                        r.on_datagram(&buffer[..n], arrival)
-                    {
-                        if payload.len() == FRAME_BYTES
-                            && last_complete.is_none_or(|old| stream_core::is_newer(frame_id, old))
+            if n > 0 && n <= MAX_UDP {
+                if let Ok(packet) = PacketRef::decode(&buffer[..n]) {
+                    if valid_video_packet(packet, sid) {
+                        random ^= random << 13;
+                        random ^= random >> 7;
+                        random ^= random << 17;
+                        rt.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        rt.packets.fetch_add(1, Ordering::Relaxed);
+                        let drop_packet = random % 1000 < drop_permille;
+                        if drop_packet {
+                            rt.injected.fetch_add(1, Ordering::Relaxed);
+                        } else if let ReceiveEvent::FrameComplete { frame_id, payload } =
+                            r.on_packet(packet, arrival)
                         {
-                            last_complete = Some(frame_id);
-                            rt.publish(Frame {
-                                bytes: payload,
-                                at: Instant::now(),
-                                id: frame_id,
-                                session: sid,
-                            });
-                            rt.metrics.lock().unwrap().frames += 1;
-                        } else {
-                            r.recycle_frame_buffer(payload);
+                            if payload.len() == FRAME_BYTES
+                                && last_complete
+                                    .is_none_or(|old| stream_core::is_newer(frame_id, old))
+                            {
+                                last_complete = Some(frame_id);
+                                rt.frames.fetch_add(1, Ordering::Relaxed);
+                                rt.publish(Frame {
+                                    bytes: payload,
+                                    at: Instant::now(),
+                                    id: frame_id,
+                                    session: sid,
+                                });
+                            } else {
+                                r.recycle_frame_buffer(payload);
+                            }
                         }
                     }
                 }
             }
             if count.is_multiple_of(16) || n == 0 {
                 for nack in r.poll_nacks(arrival) {
-                    let mut body = [0; NACK_LEN];
-                    nack.encode(&mut body).unwrap();
-                    send(&s.control, &message(MessageType::Nack, sid, &body))?;
+                    send(&s.control, &encode_nack(sid, nack))?;
                 }
                 r.expire(arrival);
                 let stats = r.stats();
-                let mut m = rt.metrics.lock().unwrap();
-                m.nacks += stats.nacks_sent - previous_stats.nacks_sent;
-                m.requested += stats.nack_requested_packets - previous_stats.nack_requested_packets;
-                m.recovered += stats.nack_recovered_packets - previous_stats.nack_recovered_packets;
-                m.expired += stats.expired_frames - previous_stats.expired_frames;
+                rt.nacks.fetch_add(
+                    stats.nacks_sent - previous_stats.nacks_sent,
+                    Ordering::Relaxed,
+                );
+                rt.requested.fetch_add(
+                    stats.nack_requested_packets - previous_stats.nack_requested_packets,
+                    Ordering::Relaxed,
+                );
+                rt.recovered.fetch_add(
+                    stats.nack_recovered_packets - previous_stats.nack_recovered_packets,
+                    Ordering::Relaxed,
+                );
+                rt.expired.fetch_add(
+                    stats.expired_frames - previous_stats.expired_frames,
+                    Ordering::Relaxed,
+                );
                 previous_stats = stats;
             }
         }
     }
     if sid != 0 {
-        let _ = s.control.send(&message(MessageType::Goodbye, sid, &[]));
+        let _ = s.control.send(&encode_empty(MessageType::Goodbye, sid));
     }
     rt.clear();
     Ok(())
@@ -682,24 +832,25 @@ pub fn reporter(rt: Arc<Runtime>, seconds: u64) -> std::thread::JoinHandle<()> {
         let start = Instant::now();
         let faults = std::env::var("UUELITE_TEST_FAULTS").is_ok_and(|v| v == "1");
         let mut step = 0;
-        while !rt.quit.load(Ordering::Relaxed) {
+        while !rt.quit.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_secs(1));
             println!("{}", rt.snapshot());
             if faults {
                 let elapsed = start.elapsed().as_secs();
                 match step {
                     0 if elapsed >= 8 => {
-                        rt.enabled.store(false, Ordering::Relaxed);
+                        rt.set_enabled(false);
                         step += 1;
                         println!("test_event=stop");
                     }
                     1 if elapsed >= 11 => {
-                        rt.enabled.store(true, Ordering::Relaxed);
+                        rt.set_enabled(true);
                         step += 1;
                         println!("test_event=start");
                     }
                     2 if elapsed >= 18 => {
                         rt.reconnect.fetch_add(1, Ordering::Relaxed);
+                        rt.notify_waiters();
                         step += 1;
                         println!("test_event=reconnect");
                     }
@@ -717,7 +868,7 @@ pub fn reporter(rt: Arc<Runtime>, seconds: u64) -> std::thread::JoinHandle<()> {
                 }
             }
             if seconds > 0 && start.elapsed().as_secs() >= seconds {
-                rt.quit.store(true, Ordering::Relaxed);
+                rt.request_quit();
             }
         }
         while rt.workers.load(Ordering::Relaxed) > 1 {
@@ -731,14 +882,36 @@ pub fn reporter(rt: Arc<Runtime>, seconds: u64) -> std::thread::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn profile_roundtrip_and_reject_mismatch() {
-        let b = hello(MessageType::Hello, 42);
+        let b = encode_hello(MessageType::Hello, 42);
         assert!(valid_hello(PacketRef::decode(&b).unwrap()));
         let mut b = b;
         b[HEADER_LEN + 5] ^= 1;
         assert!(!valid_hello(PacketRef::decode(&b).unwrap()));
     }
+
+    #[test]
+    fn stack_control_messages_round_trip() {
+        let empty = encode_empty(MessageType::Heartbeat, 99);
+        let p = PacketRef::decode(&empty).unwrap();
+        assert_eq!(p.header.msg_type, MessageType::Heartbeat);
+        assert_eq!(p.header.session_id, 99);
+        assert!(p.payload.is_empty());
+
+        let nack = NackPayload {
+            frame_id: 123,
+            slice_id: 4,
+            slice_pkt_count: PACKETS,
+            missing_mask: 0b10101,
+        };
+        let encoded = encode_nack(99, nack);
+        let p = PacketRef::decode(&encoded).unwrap();
+        assert_eq!(p.header.msg_type, MessageType::Nack);
+        assert_eq!(NackPayload::decode(p.payload, PACKETS).unwrap(), nack);
+    }
+
     #[test]
     fn fixed_profile_rejects_stale_epoch_and_invalid_geometry() {
         let mut packed = PackedFrameBuffer::default();
@@ -757,13 +930,17 @@ mod tests {
         .unwrap();
         for range in &packed.ranges {
             let bytes = &packed.datagrams[range.2..range.3];
-            assert!(valid_video(bytes, 42));
-            assert!(!valid_video(bytes, 41));
+            assert!(valid_video_packet(PacketRef::decode(bytes).unwrap(), 42));
+            assert!(!valid_video_packet(PacketRef::decode(bytes).unwrap(), 41));
             let mut changed = bytes.to_vec();
             changed[13] = 2;
-            assert!(!valid_video(&changed, 42));
+            assert!(!valid_video_packet(
+                PacketRef::decode(&changed).unwrap(),
+                42
+            ));
         }
     }
+
     #[test]
     fn latest_frame_replaces_and_disconnect_clears() {
         let rt = Runtime::new(true);
@@ -787,5 +964,33 @@ mod tests {
         assert!(rt.take().is_none());
         assert_eq!(rt.session.load(Ordering::Relaxed), 0);
         assert!(rt.pool.lock().unwrap().len() <= 3);
+    }
+
+    #[test]
+    fn take_wait_wakes_immediately_on_publish_and_quit() {
+        let rt = Runtime::new(true);
+        let producer = rt.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            producer.publish(Frame {
+                bytes: vec![0; 16],
+                at: Instant::now(),
+                id: 77,
+                session: 1,
+            });
+        });
+        let frame = rt.take_wait(Duration::from_secs(2)).expect("frame woken");
+        assert_eq!(frame.id, 77);
+        handle.join().unwrap();
+
+        let stopper = rt.clone();
+        let stop_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            stopper.request_quit();
+        });
+        let start = Instant::now();
+        assert!(rt.take_wait(Duration::from_secs(2)).is_none());
+        assert!(start.elapsed() < Duration::from_millis(500));
+        stop_handle.join().unwrap();
     }
 }

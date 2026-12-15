@@ -15,6 +15,8 @@ struct Control {
     runtime: Option<Arc<Runtime>>,
     previous: (Instant, u64, u64, u64),
     rates: (f64, f64, f64),
+    cached_metrics: Option<serde_json::Value>,
+    last_snapshot: Instant,
 }
 fn milliseconds(value: &serde_json::Value) -> String {
     value
@@ -31,7 +33,14 @@ impl Render for Control {
         if self.animate {
             window.request_animation_frame();
         }
-        let metrics = self.runtime.as_ref().map(|rt| rt.snapshot());
+        if let Some(ref rt) = self.runtime
+            && (self.cached_metrics.is_none()
+                || self.last_snapshot.elapsed() >= Duration::from_millis(200))
+        {
+            self.cached_metrics = Some(rt.snapshot());
+            self.last_snapshot = Instant::now();
+        }
+        let metrics = self.cached_metrics.clone();
         if let Some(ref m) = metrics {
             let elapsed = self.previous.0.elapsed().as_secs_f64();
             if elapsed >= 1.0 {
@@ -86,7 +95,9 @@ impl Render for Control {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.running = true;
                                 if let Some(rt) = &this.runtime {
-                                    rt.enabled.store(true, Ordering::Relaxed);
+                                    rt.set_enabled(true);
+                                    this.cached_metrics = Some(rt.snapshot());
+                                    this.last_snapshot = Instant::now();
                                 }
                                 this.started = Instant::now();
                                 cx.notify();
@@ -105,7 +116,9 @@ impl Render for Control {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.running = false;
                                 if let Some(rt) = &this.runtime {
-                                    rt.enabled.store(false, Ordering::Relaxed);
+                                    rt.set_enabled(false);
+                                    this.cached_metrics = Some(rt.snapshot());
+                                    this.last_snapshot = Instant::now();
                                 }
                                 cx.notify();
                                 println!("diagnostics_stopped");
@@ -123,7 +136,9 @@ impl Render for Control {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(rt) = &this.runtime {
                                     rt.reconnect.fetch_add(1, Ordering::Relaxed);
-                                    rt.enabled.store(true, Ordering::Relaxed);
+                                    rt.set_enabled(true);
+                                    this.cached_metrics = Some(rt.snapshot());
+                                    this.last_snapshot = Instant::now();
                                 }
                                 cx.notify();
                             })),
@@ -232,23 +247,26 @@ fn run_app(platform_status: String, runtime: Option<Arc<Runtime>>) {
                 ..Default::default()
             },
             |_, cx| {
+                let now = Instant::now();
                 cx.new(|_| Control {
                     running: false,
-                    started: Instant::now(),
+                    started: now,
                     peer,
                     first_render: true,
                     animate: std::env::var_os("UUELITE_ANIMATE").is_some(),
                     platform_status,
                     runtime,
-                    previous: (Instant::now(), 0, 0, 0),
+                    previous: (now, 0, 0, 0),
                     rates: (0.0, 0.0, 0.0),
+                    cached_metrics: None,
+                    last_snapshot: now,
                 })
             },
         );
         cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
                 if let Some(ref rt) = quit_runtime {
-                    rt.quit.store(true, Ordering::Relaxed);
+                    rt.request_quit();
                 } else {
                     cx.quit();
                 }
@@ -265,12 +283,12 @@ fn run_app(platform_status: String, runtime: Option<Arc<Runtime>>) {
             let start = Instant::now();
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(100))
+                    .timer(Duration::from_millis(200))
                     .await;
                 if smoke_secs.is_some_and(|s| start.elapsed().as_secs() >= s)
                     && let Some(rt) = &poll_runtime
                 {
-                    rt.quit.store(true, Ordering::Relaxed);
+                    rt.request_quit();
                 }
                 let quitting = poll_runtime.as_ref().map_or_else(
                     || smoke_secs.is_some_and(|s| start.elapsed().as_secs() >= s),

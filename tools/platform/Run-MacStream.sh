@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 seconds="${1:-610}"
-pacing="${2:-800}"
+pacing="${2:-1400}"
 faults="${3:-0}"
 out="results/$(date +%Y%m%d-%H%M%S)-p2-mac"
 mkdir "$out"
