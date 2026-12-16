@@ -96,6 +96,8 @@ open -n 'uuElite Capture Probe.app' --env UUELITE_PROFILE=4k120-12bpp --env UUEL
 ```
 
 - 环境变量 `UUELITE_LOG_DIR` 可覆盖日志目录；设为 `off` / `0` 时关闭文件落盘（自动化脚本 `Run-WindowsStream.ps1` / `Run-MacStream.sh` 默认传 `off`，避免与 `results/` 重复归档）。
+- 环境变量 `UUELITE_FULL_FRAME=1` 可临时关闭 macOS `dirtyRects` 局部 Slice 增量更新，强制每帧全帧编码/发包用于 A/B 对比；`UUELITE_TX_BATCH` 可调整 `sendmsg_x` 每批包数（默认 `25`，范围 `1..=32`）。
+- 反向鼠标控制使用独立 UDP 端口 `47002`（归一化绝对坐标、左/右/中/侧键、拖拽、纵横滚轮，Windows 视频窗内自动隐藏本地光标并支持 `F11` 无边框全屏）；macOS 端需在「系统设置 → 隐私与安全性 → 辅助功能」中授予 `uuElite Capture Probe.app` 权限。
 - 汇总多份日常会话日志（只读 stdout 输出，不修改原日志）：
 
 ```powershell

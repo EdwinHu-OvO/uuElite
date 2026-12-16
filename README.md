@@ -1,67 +1,99 @@
 # uuElite
 
-uuElite 是一个面向 Thunderbolt / USB4 直连的低延迟近无损桌面串流项目，当前特化 **macOS 发起串流、Windows 接收画面**的使用场景。项目目标是在单线网桥上发送高刷新率桌面画面，并把 Windows 侧的键鼠输入低延迟地回传到 Mac。
+uuElite 是一个面向 Thunderbolt / USB4 直连的低延迟近无损桌面串流项目，当前特化 **macOS 发起串流、Windows 接收画面** 的使用场景，在单线网桥上实现 4K144 10-bit 桌面画面串流与反向低延迟控制。
 
-目前仓库处于架构和验证准备阶段。已有链路测速结果，但还没有实现视频采集、编解码、UDP 传输或远程输入。
+目前 **PoC 全阶段（P0–P4）已实测验收通过**，并已完成首轮 macOS CPU/GPU 功耗优化与反向鼠标控制接入，可用于日常 4K144 联调体验。
 
 ## 技术架构
 
-- **客户端界面**：macOS 和 Windows 客户端均使用 Rust + GPUI；GPUI 管理连接、状态、画质配置和诊断界面。
-- **Rust 共享后端**：承载跨平台协议、会话状态、调度和公共策略，当前以 `crates/stream-protocol` 与 `crates/stream-core` 划分。
-- **平台原生媒体路径**：macOS 计划接入 ScreenCaptureKit、IOSurface、Metal 和系统输入注入；Windows 计划接入 Winsock、D3D12 / HLSL、DXGI 与 Raw Input。优先使用 Rust bindings，缺少合适接口时再添加最小 native shim。
-- **视频呈现**：高刷新率视频帧走原生 GPU 呈现路径，与 GPUI 控制界面分开；两者的纹理/窗口集成方式需要原型验证。
-- **传输方向**：Mac → Windows 为视频主通道；Windows → Mac 为键鼠和必要的会话控制通道。
+- **客户端界面**：macOS 与 Windows 端均使用 Rust + GPUI（`0.3.0`，Rust 工具链固定于 `rust-toolchain.toml`）；GPUI 负责启停、重连、档位状态与实时遥测。
+- **Rust 共享核心**（均启用 `unsafe_code = "forbid"`，零平台 SDK 依赖）：
+  - `crates/stream-protocol`：32 字节公共包头、Hello/HelloAck/Nack/FrameMeta/MouseInput 线格式；
+  - `crates/stream-core`：有界 `SendRing`、平滑 `Pacer`、乱序重组与局部 Slice 1-RTT NACK 状态机；
+  - `crates/stream-codec`：`Block12bppV1`（8×1 96-bit 固定码率 10-bit RGB）CPU 参考编解码器与黄金向量；
+  - `crates/poc-session` / `crates/poc-control`：跨平台多档位会话调度、零拷贝发送抽象、持久化 JSONL 会话日志与共享 GPUI 面板。
+- **传输层**：Thunderbolt / USB4 直连网桥（MTU `16000`），零特权纯 UDP（视频 `47000` / 控制 `47001` / 输入 `47002`），`IP_DONTFRAG=1`，单包上限 15,972 B；macOS 侧通过原生 `sendmsg_x` 散射批量发包（默认 25 包/批次）+ 零自旋休眠式 Pacing。
+- **平台原生媒体与交互路径**：
+  - **macOS 发送端**（`platform/macos`）：ScreenCaptureKit `l10r` → `CVMetalTextureCache` 零拷贝 `R32Uint` 绑定 → 3 槽异步 Metal Compute 编码（基于 `dirtyRects` 元数据的局部 Slice 增量更新 + 滞回防抖 + 轮询滚刷防残影）→ 7 槽共享 `MTLBuffer` 零拷贝散射发包；CoreGraphics `CGEvent` 反向鼠标注入。
+  - **Windows 接收端**（`platform/windows`）：Winsock 接收 + 2 槽异步 D3D12 HLSL Compute 局部解码至持久化 `R10G10B10A2_UNORM` UAV + DXGI `ALLOW_TEARING` 独立原生窗口呈现（支持 `F11` 无边框全屏与自动隐藏重复本地光标）+ Win32 鼠标事件采集。
 
-完整方案和目标边界见 [系统设计摘要](docs/design/system-overview.md)。设计中的性能数据属于目标或估算，后续需要在具体硬件和系统版本上实测。
-细化的 [架构设计](docs/design/architecture.md) 和 [Roadmap](docs/roadmap.md) 从文档索引中维护。
-客户端与平台 API 的选型见 [技术栈](docs/design/technology-stack.md)；交互消息定义入口见 [交互协议草稿](docs/protocol/interaction.md)。
+完整设计与协议文档见 [文档索引](docs/README.md)：[系统设计摘要](docs/design/system-overview.md)、[架构设计](docs/design/architecture.md)、[技术栈](docs/design/technology-stack.md)、[视频传输协议 v1](docs/protocol/video-transport-v1.md)、[12 bpp 编解码规范 v1](docs/protocol/codec-12bpp-v1.md)、[交互控制协议 v1](docs/protocol/interaction.md)。
+
+## 实测结果摘要
+
+测试环境：MacBook Air M4（macOS `26B131`，`bridge0` MTU `16000`）→ Windows 11（Ryzen 9 9900X + RTX 4070 Ti SUPER，`NlMtu 16000`）雷电直连，无 relay。
+
+- **4K144 30 分钟连续烤机**（[PoC 验收报告](docs/records/2026-12-15-poc-acceptance.md)）：稳态呈现 **143.34 fps / 14.30 Gbps**（累计 255,014 帧 / 3.18 TB / 2.04 亿包），**0 过期帧、0 错、内存零泄漏**；0.5% 人工丢包 + 5 次会话重连 + Resize 演练下 1-RTT NACK 恢复率 **99.40%–99.55%**。
+- **12 bpp 编解码校验**（[P3 实测记录](docs/records/2026-12-15-p3-codec-12bpp.md)）：CPU Oracle / Metal / HLSL 三端 **0 bit 差异**；10-bit 平滑渐变无损（∞ dB），IDE/AA 文字 50.95 dB，游戏纹理 44.44 dB。
+- **macOS 功耗与资源优化**（[功耗优化记录](docs/records/2026-12-15-macos-power-optimization.md)，M4 `libIOReport` 硬件读数）：
+  - 日常静止/微动桌面（脏 Slice）：整颗 M4 SoC 仅 **0.453 W**（仅比空载 0.294 W 高 0.159 W，GPU **0.088 W**）；
+  - 144 Hz 高频局部窗口动画（占屏高 58%）：整颗 M4 SoC 功耗从 12.12 W 降至 **6.99 W（-42.3%）**，应用进程 CPU 从 73.5–103.1% 降至 **23.9–26.0%**，呈现仍保持 **143.25 fps / 0 NACK**；
+  - 局部更新下软件分段与 GPU 耗时：Mac `callback_to_send` P50 **9.37 ms** / `gpu_encode` P50 **2.27 ms**，Windows `receive_to_upload` P50 **0.370 ms** / `gpu_decode` P50 **0.334 ms** / `present_call` P50 **0.132 ms**（本机分段计时，不含高速相机端到端光子延迟测量）。
 
 ## 仓库结构
 
 ```text
 .
 ├── AGENTS.md                 # Agent 行为和项目约束
-├── Cargo.toml                # Rust workspace
+├── Cargo.toml                # Rust workspace（工具链固定于 rust-toolchain.toml）
 ├── Cargo.lock
 ├── crates/
-│   ├── stream-protocol/      # 跨平台协议定义
-│   └── stream-core/          # 共享会话和串流逻辑
+│   ├── stream-protocol/      # 跨平台线格式协议 v1（视频 / 控制 / FrameMeta / MouseInput）
+│   ├── stream-core/          # 共享会话、Pacer、SendRing 与局部 Slice 重组状态机
+│   ├── stream-codec/         # Block12bppV1 CPU 参考实现与黄金测试向量
+│   ├── poc-session/          # 多档位会话、零拷贝发包抽象与持久化 JSONL 日志
+│   └── poc-control/          # 双端共享 GPUI 0.3.0 控制与遥测界面
 ├── platform/
-│   ├── macos/                # GPUI 发送客户端与 macOS 适配
-│   └── windows/              # GPUI 接收客户端与 Windows 适配
+│   ├── macos/                # ScreenCaptureKit + Metal R32Uint 编码 + sendmsg_x + CGEvent 鼠标注入
+│   └── windows/              # Winsock + D3D12 HLSL 局部解码 + DXGI 独立呈现 + Win32 鼠标采集
 ├── docs/
 │   ├── README.md             # 文档索引和过程记录入口
-│   ├── design/               # 架构与技术栈
-│   ├── protocol/             # 协议文档
-│   ├── roadmap.md            # 分阶段路线图
-│   └── records/              # 验证记录与架构决策
+│   ├── design/               # 系统与架构设计
+│   ├── protocol/             # 视频传输、12 bpp 编解码与交互控制协议
+│   ├── plans/                # 分阶段 PoC 执行计划
+│   └── records/              # 全阶段实测记录、功耗优化与 PoC 验收报告
 ├── tools/
 │   ├── README.md             # 工具脚本组织约定
-│   └── network/              # 网桥与网络验证工具
-└── results/                  # 链路测速原始结果和报告
+│   ├── network/              # 雷电网桥测速与 P0 UDP/NACK 压测工具
+│   └── platform/             # 平台探针、双端串流脚本、打包脚本与日志汇总工具
+└── results/                  # 原始实测归档（只增不改）
 ```
-
-Agent 和贡献者从 [AGENTS.md](AGENTS.md) 开始；过程记录入口在 [docs 文档索引](docs/README.md)。
-工具脚本按职责域收录在 [tools/](tools/README.md) 下；雷电网桥测速脚本的使用说明见 [tools/network](tools/network/README.md)。
 
 ## 开发状态
 
-- [x] 建立 Rust workspace 和平台目录
-- [x] 整理设计摘要与已有雷电网桥测速记录
-- [ ] 定义并验证 Rust 与原生端之间的接口
-- [ ] 确认跨平台视频包和控制包协议
-- [ ] 实现并单独验证链路、采集、编解码和呈现路径
+- [x] P0：MTU 16000 零特权平滑 UDP + 有界 1-RTT NACK 传输底座与跨机 14.8 Gbps 实测
+- [x] P1：macOS ScreenCaptureKit / Windows D3D12+DXGI 独立窗口探针与双端 GPUI 0.3.0 控制面
+- [x] P2：1080p60 实时桌面直通、热路径瓶颈修复与真实雷电热插拔重连验证
+- [x] P3：`Block12bppV1` 规范冻结、CPU Oracle 与 Metal / HLSL Compute 0-bit 一致性实测
+- [x] P4：6 档位动态协商、4K144 阶梯调优、故障演练、30 分钟连续烤机验收与日常持久化日志
+- [x] macOS CPU/GPU 功耗优化：零拷贝 `MTLBuffer` + `sendmsg_x(25)`、零自旋 Pacing、`R32Uint` 编码与 `dirtyRects` 增量 Slice
+- [x] 反向鼠标控制（Windows → macOS，UDP 47002，移动/多键/拖拽/双三击/纵横滚轮/`F11` 全屏）
+- [ ] 反向键盘输入注入（含组合键、修饰键同步与窗口焦点管理）
+- [ ] `CGVirtualDisplay` 原生虚拟显示器托管（含与串流分辨率 1:1 对齐以消除系统缩放 GPU 开销）
+- [ ] 自动链路建链与退出还原（macOS `bridge0` MTU 16000 重启/热插拔自愈）
+- [ ] 高速相机端到端光子延迟（Glass-to-Glass）仪器实测与音频串流评估
 
-## 构建
+## 构建与运行
 
-Rust workspace 和 GPUI 客户端使用稳定版 Rust 与 Cargo。macOS/Windows 客户端构建还需要对应系统 SDK；客户端工程尚未建立：
+详细脚本参数与环境变量说明见 [tools/platform/README.md](tools/platform/README.md)。
 
 ```powershell
-cargo check --workspace
+# 代码检查与单元测试（31/31）
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+
+# Windows 接收端构建与日常启动（默认自动协商 macOS 档位，按 F11 全屏）
+cargo build --locked --release -p windows-present-probe
+.\target\release\windows-present-probe.exe --stream
 ```
 
-完整设备依赖、GPUI revision 和支持系统版本会在最小客户端原型落地时补充。
+```bash
+# macOS 发送端构建、签名打包与日常启动（默认 4k144-12bpp，需先授予「屏幕录制」与「辅助功能」权限）
+cargo build --locked --release -p macos-capture-probe
+bash tools/platform/Bundle-CaptureProbe.sh release
+open -n 'uuElite Capture Probe.app' --args --stream
+```
 
-## 设计输入
-
-初始技术方案来自用户提供的 Thunderbolt / USB4 串流设计文档。仓库中的摘要用于跟踪实现方向，不代表每项算法、系统 API、链路预算或延迟数字已经得到验证。已有实测基线及其方法见 [文档索引](docs/README.md) 中的链路测速记录。
+- 首次使用前需确认双端雷电网桥 MTU 为 `16000`（macOS 重启后若退回 1500，客户端会提示执行 `sudo ifconfig bridge0 mtu 16000`）。
+- 日常使用会自动写入持久化 JSONL 会话日志（Windows：`%LOCALAPPDATA%\uuElite\logs\`；macOS：`~/Library/Logs/uuElite/`），可用 `python tools/platform/summarize_logs.py <日志目录>` 累计汇总。

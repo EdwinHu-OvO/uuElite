@@ -14,10 +14,11 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 
 - [视频传输协议 v1](protocol/video-transport-v1.md)：P0 冻结草案，定义 32 字节公共包头、Hello/HelloAck/Nack 线格式及会话与有界重传语义。
 - [12 bpp 编解码规范 v1](protocol/codec-12bpp-v1.md)：P3 冻结规范，定义 8×1 96-bit（3×`u32` LE）块布局、Ramp16/YCoCg-R DPCM/DirectRgbEscape 模式与跨语言确定性选择规则。
-- [交互协议](protocol/interaction.md)：空白草稿，供后续逐步定义 Windows → macOS 输入控制消息。
+- [交互协议](protocol/interaction.md)：已冻结鼠标控制协议 v1（UDP 47002，48 字节固定大端序报文，覆盖归一化绝对坐标移动、左/右/中/侧键、拖拽与纵横滚轮）。
 
 ## 过程记录
 
+- [macOS 发送端 CPU/GPU 功耗优化与鼠标控制记录（2026-12-15）](records/2026-12-15-macos-power-optimization.md)：引入零拷贝 `MTLBuffer` + `sendmsg_x(25)`、零自旋 Pacing、`R32Uint` 编码、元数据级 `dirtyRects` 增量 Slice 及 UDP 47002 反向鼠标控制；实测日常桌面 M4 SoC 功耗仅 **0.453 W**（GPU 0.088 W），144 Hz 动画场景整颗 SoC 从 12.12 W 降至 **6.99 W（-42.3%）**，且 143.25 fps 切换无卡顿、0.5% 丢包恢复率 99.45%。
 - [P4 4K144 12 bpp 接入与 PoC 最终验收报告（2026-12-15）](records/2026-12-15-poc-acceptance.md)：接入 `Block12bppV1` 与 6 档位动态协商、macOS 3 槽异步 Metal 流水线及日常持久化 JSONL 日志；完成 1080p60→4K144 阶梯调优、4K144 0.5% 丢包+故障演练（99.40% 恢复）及 30 分钟连续 4K144 烤机（143.34 fps / 14.30 Gbps / 2.04 亿包 0 过期 0 错 / 内存平稳）。
 - [P3 12 bpp 编解码 CPU Oracle 与 Metal/HLSL 实测（2026-12-15）](records/2026-12-15-p3-codec-12bpp.md)：冻结 `Block12bppV1` 规范与零依赖 CPU Oracle，Metal 编码（含 `CVMetalTextureCache` 零拷贝）与 D3D12 HLSL 解码（含 32 Slice 局部更新）均达成 0 bit 差异；4K 合计 GPU 耗时实测 1.52–2.21 ms（超 `<0.5 ms` 初稿估算但远低于 4K144 帧周期）。
 - [P2 热路径瓶颈与呈现停顿修复记录（2026-12-15）](records/2026-12-15-p2-bottleneck-fixes.md)：消除 `Mutex` 优先级反转、144 Hz UI 快照抖动与轮询唤醒，解耦 Win32 消息/2 槽异步 D3D12 呈现并提速 pacing 至 1400 MB/s；Windows 上传延迟 P50 2.536→0.402 ms、P99 9.088→0.571 ms，Mac CPU 68.8%→44.0%。
