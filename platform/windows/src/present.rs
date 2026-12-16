@@ -1,4 +1,5 @@
-use poc_session::{Runtime, StreamProfile};
+use poc_session::{encode_mouse_input, Runtime, StreamProfile};
+use std::net::UdpSocket;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
@@ -10,7 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 use stream_codec::BLOCK_PIXELS;
-use stream_protocol::CodecMode;
+use stream_protocol::{
+    CodecMode, MouseButton, MouseEventKind, MouseInputPayload, MOUSE_MASK_BACK, MOUSE_MASK_FORWARD,
+    MOUSE_MASK_LEFT, MOUSE_MASK_MIDDLE, MOUSE_MASK_RIGHT,
+};
 use windows::{
     core::{w, Interface, Result, BOOL, HRESULT},
     Win32::{
@@ -19,9 +23,16 @@ use windows::{
             Direct3D::*,
             Direct3D12::*,
             Dxgi::{Common::*, *},
+            Gdi::{
+                GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO,
+                MONITOR_DEFAULTTONEAREST,
+            },
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::*},
-        UI::WindowsAndMessaging::*,
+        UI::{
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            WindowsAndMessaging::*,
+        },
     },
 };
 
@@ -43,6 +54,142 @@ struct StreamWindowState {
     minimized: Arc<AtomicBool>,
     resizes: Arc<AtomicU32>,
     resize_stage: u32,
+    input_sock: Option<UdpSocket>,
+    mouse_seq: u32,
+    buttons_mask: u8,
+    last_norm: (u16, u16),
+    fullscreen: bool,
+    saved_style: i32,
+    saved_rect: RECT,
+}
+
+impl StreamWindowState {
+    unsafe fn client_norm(&self, hwnd: HWND, x: i32, y: i32) -> Option<(u16, u16)> {
+        let mut rect = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
+            return None;
+        }
+        let w = (rect.right - rect.left).max(1);
+        let h = (rect.bottom - rect.top).max(1);
+        let cx = x.clamp(0, w - 1) as u64;
+        let cy = y.clamp(0, h - 1) as u64;
+        let nx = if w <= 1 {
+            0
+        } else {
+            (cx * 65535 / (w - 1) as u64) as u16
+        };
+        let ny = if h <= 1 {
+            0
+        } else {
+            (cy * 65535 / (h - 1) as u64) as u16
+        };
+        Some((nx, ny))
+    }
+
+    fn send_mouse(
+        &mut self,
+        kind: MouseEventKind,
+        button: MouseButton,
+        x_norm: u16,
+        y_norm: u16,
+        wheel_x: i16,
+        wheel_y: i16,
+    ) {
+        let Some(ref sock) = self.input_sock else {
+            return;
+        };
+        if !self.runtime.connected.load(Ordering::Relaxed)
+            || !self.runtime.enabled.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let sid = self.runtime.session.load(Ordering::Acquire);
+        if sid == 0 {
+            return;
+        }
+        self.mouse_seq = self.mouse_seq.wrapping_add(1);
+        let payload = MouseInputPayload {
+            seq: self.mouse_seq,
+            kind,
+            button,
+            buttons_mask: self.buttons_mask,
+            x_norm,
+            y_norm,
+            wheel_x,
+            wheel_y,
+        };
+        let pkt = encode_mouse_input(sid, payload);
+        let _ = sock.send(&pkt);
+    }
+
+    unsafe fn toggle_fullscreen(&mut self, hwnd: HWND) {
+        unsafe {
+            if !self.fullscreen {
+                self.saved_style = GetWindowLongW(hwnd, GWL_STYLE);
+                let _ = GetWindowRect(hwnd, &mut self.saved_rect);
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(mon, &mut info).as_bool() {
+                    let r = info.rcMonitor;
+                    let style = (self.saved_style as u32) & !(WS_OVERLAPPEDWINDOW.0);
+                    SetWindowLongW(hwnd, GWL_STYLE, (style | WS_POPUP.0) as i32);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOP),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                    self.fullscreen = true;
+                }
+            } else {
+                SetWindowLongW(hwnd, GWL_STYLE, self.saved_style);
+                let r = self.saved_rect;
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                );
+                self.fullscreen = false;
+            }
+        }
+    }
+}
+
+fn wparam_mouse_mask(wp: WPARAM) -> u8 {
+    let f = wp.0 as u32;
+    let mut m = 0u8;
+    if (f & 0x0001) != 0 {
+        m |= MOUSE_MASK_LEFT;
+    }
+    if (f & 0x0002) != 0 {
+        m |= MOUSE_MASK_RIGHT;
+    }
+    if (f & 0x0010) != 0 {
+        m |= MOUSE_MASK_MIDDLE;
+    }
+    if (f & 0x0020) != 0 {
+        m |= MOUSE_MASK_BACK;
+    }
+    if (f & 0x0040) != 0 {
+        m |= MOUSE_MASK_FORWARD;
+    }
+    m
+}
+
+fn lparam_xy(lp: LPARAM) -> (i32, i32) {
+    let x = (lp.0 & 0xffff) as i16 as i32;
+    let y = ((lp.0 >> 16) & 0xffff) as i16 as i32;
+    (x, y)
 }
 
 unsafe extern "system" fn stream_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -58,6 +205,118 @@ unsafe extern "system" fn stream_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             }
             WM_APP_DESTROY => {
                 let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                if !ptr.is_null() && (lp.0 & 0xffff) as u32 == HTCLIENT {
+                    let st = &*ptr;
+                    if st.input_sock.is_some() && st.runtime.connected.load(Ordering::Relaxed) {
+                        // macOS renders its native cursor into the stream; hide the duplicate local cursor.
+                        SetCursor(None);
+                        return LRESULT(1);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_MOUSEMOVE => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let (x, y) = lparam_xy(lp);
+                    if let Some((nx, ny)) = st.client_norm(hwnd, x, y) {
+                        let mask = wparam_mouse_mask(wp);
+                        if (nx, ny) != st.last_norm || mask != st.buttons_mask {
+                            st.buttons_mask = mask;
+                            st.last_norm = (nx, ny);
+                            st.send_mouse(MouseEventKind::Move, MouseButton::None, nx, ny, 0, 0);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let (btn, bit) = match msg {
+                        WM_LBUTTONDOWN => (MouseButton::Left, MOUSE_MASK_LEFT),
+                        WM_RBUTTONDOWN => (MouseButton::Right, MOUSE_MASK_RIGHT),
+                        WM_MBUTTONDOWN => (MouseButton::Middle, MOUSE_MASK_MIDDLE),
+                        _ => match ((wp.0 >> 16) & 0xffff) as u16 {
+                            1 => (MouseButton::Back, MOUSE_MASK_BACK),
+                            2 => (MouseButton::Forward, MOUSE_MASK_FORWARD),
+                            _ => (MouseButton::None, 0),
+                        },
+                    };
+                    if btn != MouseButton::None {
+                        if st.buttons_mask == 0 {
+                            SetCapture(hwnd);
+                        }
+                        st.buttons_mask |= bit;
+                        let (x, y) = lparam_xy(lp);
+                        let (nx, ny) = st.client_norm(hwnd, x, y).unwrap_or(st.last_norm);
+                        st.last_norm = (nx, ny);
+                        st.send_mouse(MouseEventKind::ButtonDown, btn, nx, ny, 0, 0);
+                    }
+                }
+                LRESULT(if msg == WM_XBUTTONDOWN { 1 } else { 0 })
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let (btn, bit) = match msg {
+                        WM_LBUTTONUP => (MouseButton::Left, MOUSE_MASK_LEFT),
+                        WM_RBUTTONUP => (MouseButton::Right, MOUSE_MASK_RIGHT),
+                        WM_MBUTTONUP => (MouseButton::Middle, MOUSE_MASK_MIDDLE),
+                        _ => match ((wp.0 >> 16) & 0xffff) as u16 {
+                            1 => (MouseButton::Back, MOUSE_MASK_BACK),
+                            2 => (MouseButton::Forward, MOUSE_MASK_FORWARD),
+                            _ => (MouseButton::None, 0),
+                        },
+                    };
+                    if btn != MouseButton::None {
+                        st.buttons_mask &= !bit;
+                        let (x, y) = lparam_xy(lp);
+                        let (nx, ny) = st.client_norm(hwnd, x, y).unwrap_or(st.last_norm);
+                        st.last_norm = (nx, ny);
+                        st.send_mouse(MouseEventKind::ButtonUp, btn, nx, ny, 0, 0);
+                        if st.buttons_mask == 0 {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                }
+                LRESULT(if msg == WM_XBUTTONUP { 1 } else { 0 })
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let delta = ((wp.0 >> 16) & 0xffff) as i16;
+                    let (sx, sy) = lparam_xy(lp);
+                    let mut pt = POINT { x: sx, y: sy };
+                    let (nx, ny) = if ScreenToClient(hwnd, &mut pt).as_bool() {
+                        st.client_norm(hwnd, pt.x, pt.y).unwrap_or(st.last_norm)
+                    } else {
+                        st.last_norm
+                    };
+                    st.last_norm = (nx, ny);
+                    let (wx, wy) = if msg == WM_MOUSEWHEEL {
+                        (0, delta)
+                    } else {
+                        (delta, 0)
+                    };
+                    st.send_mouse(MouseEventKind::Wheel, MouseButton::None, nx, ny, wx, wy);
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED | WM_KILLFOCUS => {
+                if !ptr.is_null() {
+                    (*ptr).buttons_mask = 0;
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_KEYDOWN if wp.0 == 0x7A => {
+                // F11 toggles borderless fullscreen for full-screen 4K144 evaluation.
+                if !ptr.is_null() {
+                    (*ptr).toggle_fullscreen(hwnd);
+                }
                 LRESULT(0)
             }
             WM_SIZE => {
@@ -551,6 +810,7 @@ impl StreamGpu {
         &mut self,
         idx: usize,
         record_decode_ts: bool,
+        decode_runs: &[(u32, u32, u32)],
     ) -> Result<(Instant, Instant)> {
         unsafe {
             let back: ID3D12Resource = self.swap.GetBuffer(idx as u32)?;
@@ -560,7 +820,6 @@ impl StreamGpu {
 
             if let Some(ref dp) = self.decode {
                 let blocks_per_row = self.width / BLOCK_PIXELS as u32;
-                let constants = [self.width, blocks_per_row, 0u32, self.height, 0u32];
                 let q0 = (idx * 2) as u32;
                 let q1 = q0 + 1;
                 if record_decode_ts {
@@ -570,8 +829,6 @@ impl StreamGpu {
                 self.list.SetComputeRootSignature(&dp.root_sig);
                 self.list.SetPipelineState(&dp.pso);
                 self.list.SetDescriptorHeaps(&[Some(dp.uav_heap.clone())]);
-                self.list
-                    .SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                 self.list.SetComputeRootShaderResourceView(
                     1,
                     slot.upload.resource.GetGPUVirtualAddress(),
@@ -580,8 +837,16 @@ impl StreamGpu {
                     2,
                     dp.uav_heap.GetGPUDescriptorHandleForHeapStart(),
                 );
-                self.list
-                    .Dispatch(blocks_per_row.div_ceil(32), self.height.div_ceil(4), 1);
+                for &(row_start, row_count, block_base) in decode_runs {
+                    if row_count == 0 {
+                        continue;
+                    }
+                    let constants = [self.width, blocks_per_row, row_start, row_count, block_base];
+                    self.list
+                        .SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                    self.list
+                        .Dispatch(blocks_per_row.div_ceil(32), row_count.div_ceil(4), 1);
+                }
                 if record_decode_ts {
                     self.list
                         .EndQuery(&dp.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, q1);
@@ -735,8 +1000,46 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Decoupled Win32 message thread + 2-slot pipelined D3D12 presentation thread for P2 live streaming.
-pub fn stream(runtime: Arc<Runtime>) -> Result<()> {
+/// Coalesce active slices in `slice_mask` (tightly packed at offset 0 of upload buffer)
+/// into contiguous `(row_start, row_count, packed_block_base)` HLSL decode dispatches.
+fn build_packed_decode_runs(
+    profile: &StreamProfile,
+    slice_mask: u32,
+) -> ([(u32, u32, u32); 32], usize) {
+    let mut runs = [(0u32, 0u32, 0u32); 32];
+    let mut count = 0usize;
+    let mut packed_blocks = 0u32;
+    let mut cur: Option<(u32, u32, u32)> = None;
+    for g in &profile.slice_geoms {
+        if (slice_mask & (1u32 << g.slice_id)) != 0 {
+            match cur {
+                Some((rs, rc, bb)) if rs + rc == g.row_start => {
+                    cur = Some((rs, rc + g.row_count, bb));
+                }
+                Some(prev) => {
+                    runs[count] = prev;
+                    count += 1;
+                    cur = Some((g.row_start, g.row_count, packed_blocks));
+                }
+                None => {
+                    cur = Some((g.row_start, g.row_count, packed_blocks));
+                }
+            }
+            packed_blocks += g.block_count as u32;
+        } else if let Some(prev) = cur.take() {
+            runs[count] = prev;
+            count += 1;
+        }
+    }
+    if let Some(prev) = cur {
+        runs[count] = prev;
+        count += 1;
+    }
+    (runs, count)
+}
+
+/// Decoupled Win32 message thread + 2-slot pipelined D3D12 presentation thread for P2/P4 live streaming.
+pub fn stream(runtime: Arc<Runtime>, input_sock: Option<UdpSocket>) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
@@ -755,7 +1058,7 @@ pub fn stream(runtime: Arc<Runtime>) -> Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class.lpszClassName,
-            w!("uuElite D3D12 live stream"),
+            w!("uuElite D3D12 live stream (F11 fullscreen)"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -773,6 +1076,13 @@ pub fn stream(runtime: Arc<Runtime>) -> Result<()> {
             minimized: minimized.clone(),
             resizes: resizes.clone(),
             resize_stage: 0,
+            input_sock,
+            mouse_seq: 0,
+            buttons_mask: 0,
+            last_norm: (0, 0),
+            fullscreen: false,
+            saved_style: 0,
+            saved_rect: RECT::default(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         // A console-free launcher may pass SW_HIDE in STARTUPINFO. Explicitly show
@@ -870,7 +1180,7 @@ unsafe fn render_stream_frames(
                     std::slice::from_raw_parts_mut(slot.upload.mapped, slot.upload.size_bytes)
                         .fill(0);
                 }
-                gpu.submit_and_present(idx, false)?;
+                gpu.submit_and_present(idx, false, &[(0, gpu.height, 0)])?;
                 blank = true;
                 displayed_session = sid;
                 rt.cleared.fetch_add(1, Ordering::Relaxed);
@@ -883,10 +1193,18 @@ unsafe fn render_stream_frames(
             let connected_now =
                 rt.connected.load(Ordering::Acquire) && rt.enabled.load(Ordering::Acquire);
             let sid_now = rt.session.load(Ordering::Acquire);
+            let full_mask = current_profile.full_slice_mask();
+            let slice_mask = if f.slice_mask == 0 {
+                full_mask
+            } else {
+                f.slice_mask & full_mask
+            };
+            let expected_bytes = current_profile.bytes_for_slice_mask(slice_mask);
             if !connected_now
                 || f.session != sid_now
                 || sid_now != displayed_session
-                || f.bytes.len() != current_profile.frame_bytes
+                || slice_mask == 0
+                || f.bytes.len() != expected_bytes
             {
                 rt.recycle(f.bytes);
                 continue;
@@ -895,27 +1213,30 @@ unsafe fn render_stream_frames(
             if let Some(gpu_ms) = gpu.wait_slot(idx)? {
                 rt.record_gpu_decode_ms(gpu_ms);
             }
-            {
+            let (runs, run_count) = if gpu.codec == CodecMode::Block12bppV1 {
                 let slot = &gpu.slots[idx];
                 let dest =
                     std::slice::from_raw_parts_mut(slot.upload.mapped, slot.upload.size_bytes);
-                if gpu.codec == CodecMode::Block12bppV1 {
+                dest[..expected_bytes].copy_from_slice(&f.bytes);
+                build_packed_decode_runs(&current_profile, slice_mask)
+            } else {
+                let slot = &gpu.slots[idx];
+                let dest =
+                    std::slice::from_raw_parts_mut(slot.upload.mapped, slot.upload.size_bytes);
+                let row_bytes = gpu.width as usize * 4;
+                if slot.upload.pitch == row_bytes {
                     dest[..current_profile.frame_bytes].copy_from_slice(&f.bytes);
                 } else {
-                    let row_bytes = gpu.width as usize * 4;
-                    if slot.upload.pitch == row_bytes {
-                        dest[..current_profile.frame_bytes].copy_from_slice(&f.bytes);
-                    } else {
-                        for y in 0..gpu.height as usize {
-                            dest[y * slot.upload.pitch..y * slot.upload.pitch + row_bytes]
-                                .copy_from_slice(&f.bytes[y * row_bytes..(y + 1) * row_bytes]);
-                        }
+                    for y in 0..gpu.height as usize {
+                        dest[y * slot.upload.pitch..y * slot.upload.pitch + row_bytes]
+                            .copy_from_slice(&f.bytes[y * row_bytes..(y + 1) * row_bytes]);
                     }
                 }
-            }
+                ([(0u32, gpu.height, 0u32); 32], 1)
+            };
             let receive_at = f.at;
             rt.recycle(f.bytes);
-            let (submitted, presented) = gpu.submit_and_present(idx, true)?;
+            let (submitted, presented) = gpu.submit_and_present(idx, true, &runs[..run_count])?;
             rt.record_present(receive_at, submitted, presented);
             blank = false;
             frame += 1;

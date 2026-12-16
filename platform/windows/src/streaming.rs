@@ -1,4 +1,4 @@
-use poc_session::{Runtime, Sockets};
+use poc_session::{Runtime, Sockets, INPUT_PORT};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::os::windows::io::AsRawSocket;
 use std::{
@@ -40,6 +40,15 @@ fn socket(bind: SocketAddr, peer: SocketAddr, video: bool) -> io::Result<UdpSock
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let peer = std::env::var("UUELITE_PEER").unwrap_or("169.254.161.184".into());
     let bind = std::env::var("UUELITE_BIND").unwrap_or("169.254.40.73".into());
+    let input_peer = peer.clone();
+    let input_bind = bind.clone();
+    let input_sock = UdpSocket::bind(format!("{input_bind}:0"))
+        .and_then(|s| {
+            s.connect(format!("{input_peer}:{INPUT_PORT}"))?;
+            s.set_nonblocking(true)?;
+            Ok(s)
+        })
+        .ok();
     let make_sockets = move || -> io::Result<Sockets> {
         Ok(Sockets {
             video: socket(
@@ -109,7 +118,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let render_rt = rt.clone();
     let render = std::thread::spawn(move || {
-        if let Err(e) = super::present::stream(render_rt.clone()) {
+        if let Err(e) = super::present::stream(render_rt.clone(), input_sock) {
             render_rt.fail(e);
         }
         render_rt.request_quit();

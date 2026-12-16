@@ -6,10 +6,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use stream_protocol::{
-    DecodeError, MessageType, NackPayload, PacketHeader, PacketRef, HEADER_LEN, MAX_SLICE_PACKETS,
+    DecodeError, FrameMetaPayload, MessageType, NackPayload, PacketHeader, PacketRef,
+    FLAG_PARTIAL_FRAME, HEADER_LEN, MAX_SLICE_PACKETS,
 };
 
 pub const MAX_RETAINED_FRAMES: usize = 3;
+
+/// Full active-slice bitmask for `expected_slices` (`1..=32`).
+#[inline]
+pub const fn full_slice_mask(expected_slices: u8) -> u32 {
+    if expected_slices >= 32 {
+        u32::MAX
+    } else if expected_slices == 0 {
+        0
+    } else {
+        (1u32 << expected_slices) - 1
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -578,7 +591,10 @@ struct FrameSlot {
     deadline: Instant,
     highest_slice_seen: Option<u8>,
     highest_slice_pkt_count: u8,
-    completed_slices: u8,
+    expected_slice_mask: u32,
+    completed_slice_mask: u32,
+    has_meta: bool,
+    is_partial: bool,
     slices: Vec<SliceSlot>,
     staging: Vec<u8>,
 }
@@ -597,22 +613,35 @@ impl FrameSlot {
             deadline,
             highest_slice_seen: None,
             highest_slice_pkt_count: 0,
-            completed_slices: 0,
+            expected_slice_mask: full_slice_mask(expected_slices),
+            completed_slice_mask: 0,
+            has_meta: false,
+            is_partial: false,
             slices: (0..usize::from(expected_slices))
                 .map(|_| SliceSlot::empty())
                 .collect(),
             staging: vec![0u8; total_bytes],
         }
     }
-    fn reset(&mut self, frame_id: u32, deadline: Instant) {
+    fn reset(&mut self, frame_id: u32, deadline: Instant, expected_slices: u8) {
         self.frame_id = frame_id;
         self.deadline = deadline;
         self.highest_slice_seen = None;
         self.highest_slice_pkt_count = 0;
-        self.completed_slices = 0;
+        self.expected_slice_mask = full_slice_mask(expected_slices);
+        self.completed_slice_mask = 0;
+        self.has_meta = false;
+        self.is_partial = false;
         for slice in &mut self.slices {
             slice.reset();
         }
+    }
+    fn ready_to_complete(&self) -> bool {
+        if self.is_partial && !self.has_meta {
+            return false;
+        }
+        self.expected_slice_mask != 0
+            && (self.completed_slice_mask & self.expected_slice_mask) == self.expected_slice_mask
     }
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -621,7 +650,11 @@ pub enum ReceiveEvent {
     Duplicate,
     Ignored,
     Nack(NackPayload),
-    FrameComplete { frame_id: u32, payload: Vec<u8> },
+    FrameComplete {
+        frame_id: u32,
+        slice_mask: u32,
+        payload: Vec<u8>,
+    },
 }
 #[derive(Debug)]
 pub struct Receiver {
@@ -696,9 +729,143 @@ impl Receiver {
         };
         self.on_packet(packet, now)
     }
+    fn allocate_or_find_slot(&mut self, frame_id: u32, now: Instant) -> Option<usize> {
+        let frame_is_active = self.slots.iter().any(|slot| slot.frame_id == frame_id);
+        if let Some(newest) = self.newest_frame_id {
+            if !frame_is_active && !is_newer(frame_id, newest) {
+                self.stats.stale_packets += 1;
+                return None;
+            }
+            if is_newer(frame_id, newest) {
+                self.newest_frame_id = Some(frame_id);
+                self.newest_frame_packets = 1;
+            } else if frame_id == newest {
+                self.newest_frame_packets = self.newest_frame_packets.saturating_add(1);
+            }
+        } else {
+            self.newest_frame_id = Some(frame_id);
+            self.newest_frame_packets = 1;
+        }
+        match self.slots.iter().position(|slot| slot.frame_id == frame_id) {
+            Some(index) => Some(index),
+            None => {
+                let deadline = now + self.config.slice_deadline;
+                if self.slots.len() < self.config.max_frames {
+                    let slot = match self.free_slots.pop() {
+                        Some(mut reused) => {
+                            reused.reset(frame_id, deadline, self.config.expected_slices);
+                            reused
+                        }
+                        None => FrameSlot::new(
+                            frame_id,
+                            deadline,
+                            self.config.expected_slices,
+                            self.config.expected_packets_per_slice,
+                            self.slot_stride,
+                        ),
+                    };
+                    self.slots.push(slot);
+                    Some(self.slots.len() - 1)
+                } else if let Some(index) = self.oldest_slot(frame_id) {
+                    self.stats.expired_frames += 1;
+                    self.slots[index].reset(frame_id, deadline, self.config.expected_slices);
+                    Some(index)
+                } else {
+                    self.stats.stale_packets += 1;
+                    None
+                }
+            }
+        }
+    }
+
+    fn complete_slot(&mut self, frame_index: usize) -> ReceiveEvent {
+        let slot = &self.slots[frame_index];
+        let slice_mask = slot.expected_slice_mask;
+        let total_bytes: usize = slot
+            .slices
+            .iter()
+            .enumerate()
+            .filter(|&(s_idx, _)| (slice_mask & (1u32 << s_idx)) != 0)
+            .map(|(_, s)| {
+                s.packet_lens[..usize::from(s.packet_count)]
+                    .iter()
+                    .map(|&len| usize::from(len))
+                    .sum::<usize>()
+            })
+            .sum();
+        let mut frame_payload = self
+            .free_payloads
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(total_bytes));
+        frame_payload.clear();
+        if frame_payload.capacity() < total_bytes {
+            frame_payload.reserve(total_bytes - frame_payload.capacity());
+        }
+        let pkts_per_slice = usize::from(self.config.expected_packets_per_slice);
+        for (s_idx, s) in slot.slices.iter().enumerate() {
+            if (slice_mask & (1u32 << s_idx)) == 0 {
+                continue;
+            }
+            let slice_base = s_idx * pkts_per_slice;
+            for (p_idx, &packet_len) in s
+                .packet_lens
+                .iter()
+                .take(usize::from(s.packet_count))
+                .enumerate()
+            {
+                let len = usize::from(packet_len);
+                let start = (slice_base + p_idx) * self.slot_stride;
+                frame_payload.extend_from_slice(&slot.staging[start..start + len]);
+            }
+        }
+        let frame_id = slot.frame_id;
+        let completed_slot = self.slots.swap_remove(frame_index);
+        if self.free_slots.len() < self.config.max_frames {
+            self.free_slots.push(completed_slot);
+        }
+        self.stats.completed_frames += 1;
+        ReceiveEvent::FrameComplete {
+            frame_id,
+            slice_mask,
+            payload: frame_payload,
+        }
+    }
+
     /// Process an already-decoded packet without decoding its header a second time.
     pub fn on_packet(&mut self, packet: PacketRef<'_>, now: Instant) -> ReceiveEvent {
         let header = packet.header;
+        if header.session_id != self.config.session_id
+            || header.config_epoch < self.config.config_epoch
+        {
+            self.stats.stale_packets += 1;
+            return ReceiveEvent::Ignored;
+        }
+        if header.msg_type == MessageType::FrameMeta {
+            let Ok(meta) = FrameMetaPayload::decode(packet.payload) else {
+                self.stats.parse_errors += 1;
+                return ReceiveEvent::Ignored;
+            };
+            let full_mask = full_slice_mask(self.config.expected_slices);
+            if meta.slice_mask == 0 || (meta.slice_mask & !full_mask) != 0 {
+                self.stats.parse_errors += 1;
+                return ReceiveEvent::Ignored;
+            }
+            let Some(frame_index) = self.allocate_or_find_slot(meta.frame_id, now) else {
+                return ReceiveEvent::Ignored;
+            };
+            let slot = &mut self.slots[frame_index];
+            slot.expected_slice_mask = meta.slice_mask;
+            slot.has_meta = true;
+            slot.is_partial = meta.slice_mask != full_mask;
+            let new_deadline = now + self.config.slice_deadline;
+            if new_deadline > slot.deadline {
+                slot.deadline = new_deadline;
+            }
+            if slot.ready_to_complete() {
+                return self.complete_slot(frame_index);
+            }
+            return ReceiveEvent::Accepted;
+        }
         if header.msg_type != MessageType::VideoData
             || header.pkt_idx >= header.slice_pkt_count
             || header.slice_pkt_count > self.config.expected_packets_per_slice
@@ -708,66 +875,13 @@ impl Receiver {
             self.stats.parse_errors += 1;
             return ReceiveEvent::Ignored;
         }
-        if header.session_id != self.config.session_id
-            || header.config_epoch < self.config.config_epoch
-        {
-            self.stats.stale_packets += 1;
+        let Some(frame_index) = self.allocate_or_find_slot(header.frame_id, now) else {
             return ReceiveEvent::Ignored;
-        }
-        let frame_is_active = self
-            .slots
-            .iter()
-            .any(|slot| slot.frame_id == header.frame_id);
-        if let Some(newest) = self.newest_frame_id {
-            if !frame_is_active && !is_newer(header.frame_id, newest) {
-                self.stats.stale_packets += 1;
-                return ReceiveEvent::Ignored;
-            }
-            if is_newer(header.frame_id, newest) {
-                self.newest_frame_id = Some(header.frame_id);
-                self.newest_frame_packets = 1;
-            } else if header.frame_id == newest {
-                self.newest_frame_packets = self.newest_frame_packets.saturating_add(1);
-            }
-        } else {
-            self.newest_frame_id = Some(header.frame_id);
-            self.newest_frame_packets = 1;
-        }
-        let frame_index = match self
-            .slots
-            .iter()
-            .position(|slot| slot.frame_id == header.frame_id)
-        {
-            Some(index) => index,
-            None => {
-                let deadline = now + self.config.slice_deadline;
-                if self.slots.len() < self.config.max_frames {
-                    let slot = match self.free_slots.pop() {
-                        Some(mut reused) => {
-                            reused.reset(header.frame_id, deadline);
-                            reused
-                        }
-                        None => FrameSlot::new(
-                            header.frame_id,
-                            deadline,
-                            self.config.expected_slices,
-                            self.config.expected_packets_per_slice,
-                            self.slot_stride,
-                        ),
-                    };
-                    self.slots.push(slot);
-                    self.slots.len() - 1
-                } else if let Some(index) = self.oldest_slot(header.frame_id) {
-                    self.stats.expired_frames += 1;
-                    self.slots[index].reset(header.frame_id, deadline);
-                    index
-                } else {
-                    self.stats.stale_packets += 1;
-                    return ReceiveEvent::Ignored;
-                }
-            }
         };
         let slot = &mut self.slots[frame_index];
+        if header.flags & FLAG_PARTIAL_FRAME != 0 {
+            slot.is_partial = true;
+        }
         let slice_idx = usize::from(header.slice_id);
         let pkt_idx = usize::from(header.pkt_idx);
         let slice = &mut slot.slices[slice_idx];
@@ -823,54 +937,15 @@ impl Receiver {
             return ReceiveEvent::Accepted;
         }
         slice.completed = true;
-        slot.completed_slices += 1;
+        if slice_idx < 32 {
+            slot.completed_slice_mask |= 1u32 << slice_idx;
+        }
         self.stats.recovered_slices += 1;
         if slice.nack_sent && slice.retransmitted_mask & slice.nack_missing_mask != 0 {
             self.stats.nack_recovered_slices += 1;
         }
-        if slot.completed_slices == self.config.expected_slices {
-            let total_bytes: usize = slot
-                .slices
-                .iter()
-                .map(|s| {
-                    s.packet_lens[..usize::from(s.packet_count)]
-                        .iter()
-                        .map(|&len| usize::from(len))
-                        .sum::<usize>()
-                })
-                .sum();
-            let mut frame_payload = self
-                .free_payloads
-                .pop()
-                .unwrap_or_else(|| Vec::with_capacity(total_bytes));
-            frame_payload.clear();
-            if frame_payload.capacity() < total_bytes {
-                frame_payload.reserve(total_bytes - frame_payload.capacity());
-            }
-            let pkts_per_slice = usize::from(self.config.expected_packets_per_slice);
-            for (s_idx, s) in slot.slices.iter().enumerate() {
-                let slice_base = s_idx * pkts_per_slice;
-                for (p_idx, &packet_len) in s
-                    .packet_lens
-                    .iter()
-                    .take(usize::from(s.packet_count))
-                    .enumerate()
-                {
-                    let len = usize::from(packet_len);
-                    let start = (slice_base + p_idx) * self.slot_stride;
-                    frame_payload.extend_from_slice(&slot.staging[start..start + len]);
-                }
-            }
-            let frame_id = slot.frame_id;
-            let completed_slot = self.slots.swap_remove(frame_index);
-            if self.free_slots.len() < self.config.max_frames {
-                self.free_slots.push(completed_slot);
-            }
-            self.stats.completed_frames += 1;
-            return ReceiveEvent::FrameComplete {
-                frame_id,
-                payload: frame_payload,
-            };
+        if slot.ready_to_complete() {
+            return self.complete_slot(frame_index);
         }
         ReceiveEvent::Accepted
     }
@@ -890,8 +965,16 @@ impl Receiver {
                 newest_frame_id.is_some_and(|newest| is_newer(newest, frame.frame_id));
             let highest_slice_seen = frame.highest_slice_seen;
             let highest_slice_pkt_count = frame.highest_slice_pkt_count;
+            let expected_mask = frame.expected_slice_mask;
+            let partial_without_meta = frame.is_partial && !frame.has_meta;
             for (slice_idx, slice) in frame.slices.iter_mut().enumerate() {
                 if slice.completed || slice.nack_sent {
+                    continue;
+                }
+                if slice_idx < 32 && (expected_mask & (1u32 << slice_idx)) == 0 {
+                    continue;
+                }
+                if partial_without_meta && slice.first_seen.is_none() {
                     continue;
                 }
                 if let Some(first_seen) = slice.first_seen {
@@ -1218,8 +1301,9 @@ mod tests {
         // 800 packets * 15 us = 12 ms total (> 8 ms single slice_deadline).
         for (i, packet) in all_packets.iter().enumerate() {
             let now = start + Duration::from_micros(i as u64 * 15);
-            if let ReceiveEvent::FrameComplete { frame_id, payload } =
-                receiver.on_datagram(&packet.bytes, now)
+            if let ReceiveEvent::FrameComplete {
+                frame_id, payload, ..
+            } = receiver.on_datagram(&packet.bytes, now)
             {
                 assert_eq!(frame_id, 1);
                 completed_payload = Some(payload);
@@ -1310,8 +1394,9 @@ mod tests {
         for nack in collected_nacks {
             for retransmit in ring.retransmit(nack) {
                 t += Duration::from_micros(10);
-                if let ReceiveEvent::FrameComplete { frame_id, payload } =
-                    receiver.on_datagram(&retransmit, t)
+                if let ReceiveEvent::FrameComplete {
+                    frame_id, payload, ..
+                } = receiver.on_datagram(&retransmit, t)
                 {
                     assert_eq!(frame_id, 1);
                     completed = Some(payload);
@@ -1349,5 +1434,77 @@ mod tests {
         }
         assert_eq!(receiver.stats().expired_frames, 1);
         assert_eq!(receiver.stats().completed_frames, 0);
+    }
+
+    #[test]
+    fn partial_slice_frame_completes_without_nacking_clean_slices() {
+        let config = PacketizerConfig {
+            max_udp_payload: (HEADER_LEN + 16) as u16,
+        };
+        let mut receiver = Receiver::new(ReceiverConfig {
+            session_id: 7,
+            expected_slices: 8,
+            expected_packets_per_slice: 2,
+            max_datagram_bytes: usize::from(config.max_udp_payload),
+            max_frames: 3,
+            slice_deadline: Duration::from_millis(8),
+            round_trip: Duration::from_micros(200),
+            ..ReceiverConfig::default()
+        });
+        let now = Instant::now();
+        let mask = (1u32 << 2) | (1u32 << 5);
+        let mut meta_pkt = [0u8; HEADER_LEN + stream_protocol::FRAME_META_LEN];
+        let mut mh =
+            PacketHeader::new(MessageType::FrameMeta, stream_protocol::FRAME_META_LEN).unwrap();
+        mh.session_id = 7;
+        mh.config_epoch = 1;
+        mh.frame_id = 10;
+        mh.encode(&mut meta_pkt).unwrap();
+        FrameMetaPayload {
+            frame_id: 10,
+            slice_mask: mask,
+        }
+        .encode(&mut meta_pkt[HEADER_LEN..])
+        .unwrap();
+
+        let s2_data = [0x22u8; 32];
+        let s5_data = [0x55u8; 32];
+        let mut s2_pkts = packetize_slice(10, 7, 1, 2, &s2_data, 0, config).unwrap();
+        let mut s5_pkts = packetize_slice(10, 7, 1, 5, &s5_data, 0, config).unwrap();
+        let mark_partial = |p: &OutgoingPacket| {
+            let mut b = p.bytes.to_vec();
+            b[6..8].copy_from_slice(&FLAG_PARTIAL_FRAME.to_be_bytes());
+            b
+        };
+        let p2_0 = mark_partial(&s2_pkts.remove(0));
+        let p2_1 = mark_partial(&s2_pkts.remove(0));
+        let p5_0 = mark_partial(&s5_pkts.remove(0));
+        let p5_1 = mark_partial(&s5_pkts.remove(0));
+
+        assert_eq!(receiver.on_datagram(&meta_pkt, now), ReceiveEvent::Accepted);
+        assert_eq!(receiver.on_datagram(&p2_0, now), ReceiveEvent::Accepted);
+        let t1 = now + Duration::from_micros(60);
+        assert_eq!(receiver.on_datagram(&p5_0, t1), ReceiveEvent::Accepted);
+        assert_eq!(receiver.on_datagram(&p5_1, t1), ReceiveEvent::Accepted);
+        let nacks = receiver.poll_nacks(t1 + Duration::from_micros(60));
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].slice_id, 2);
+        assert_eq!(nacks[0].missing_mask, 0b10);
+
+        let ev = receiver.on_datagram(&p2_1, t1 + Duration::from_micros(120));
+        match ev {
+            ReceiveEvent::FrameComplete {
+                frame_id,
+                slice_mask,
+                payload,
+            } => {
+                assert_eq!(frame_id, 10);
+                assert_eq!(slice_mask, mask);
+                assert_eq!(payload.len(), 64);
+                assert_eq!(&payload[..32], &s2_data);
+                assert_eq!(&payload[32..], &s5_data);
+            }
+            other => panic!("expected FrameComplete, got {other:?}"),
+        }
     }
 }

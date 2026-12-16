@@ -444,6 +444,70 @@ inline uint3 encode_block_12bpp_v1(thread const uint px[8]) {
     return best_words;
 }
 
+inline uint bgr10_to_rgb10(uint w) {
+    return ((w >> 20) & 0x3FFu) | (w & 0x000FFC00u) | ((w & 0x3FFu) << 20);
+}
+
+kernel void cs_encode_12bpp_v1_r32uint(
+    texture2d<uint, access::read> src_tex [[texture(0)]],
+    device uint* dst_blocks [[buffer(0)]],
+    constant EncodeParams& params [[buffer(1)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    uint bx = tid.x;
+    uint ly = tid.y;
+    if (bx >= params.blocks_per_row || ly >= params.row_count) {
+        return;
+    }
+    uint x0 = bx * 8u;
+    uint y = params.row_start + ly;
+    uint raw[8];
+    uint p0 = src_tex.read(uint2(x0, y)).x & 0x3FFFFFFFu;
+    raw[0] = p0;
+    uint p1 = p0;
+    bool has_c1 = false;
+    bool at_most_two = true;
+    for (uint i = 1u; i < 8u; ++i) {
+        uint w = src_tex.read(uint2(x0 + i, y)).x & 0x3FFFFFFFu;
+        raw[i] = w;
+        if (w == p0) {
+            continue;
+        }
+        if (!has_c1) {
+            p1 = w;
+            has_c1 = true;
+        } else if (w != p1) {
+            at_most_two = false;
+        }
+    }
+    uint3 words;
+    if (at_most_two) {
+        uint3 c0 = unpack_px(bgr10_to_rgb10(p0));
+        uint3 c1 = unpack_px(bgr10_to_rgb10(p1));
+        uint w0 = pack_anchor(0u, c0);
+        uint w1 = c1.x | (c1.y << 10) | (c1.z << 20);
+        uint w2 = 0u;
+        if (has_c1) {
+            for (uint i = 0u; i < 8u; ++i) {
+                if (raw[i] != p0) {
+                    w2 |= 15u << (4u * i);
+                }
+            }
+        }
+        words = uint3(w0, w1, w2);
+    } else {
+        uint px[8];
+        for (uint i = 0u; i < 8u; ++i) {
+            px[i] = bgr10_to_rgb10(raw[i]);
+        }
+        words = encode_block_12bpp_v1(px);
+    }
+    uint base = (params.block_base + ly * params.blocks_per_row + bx) * 3u;
+    dst_blocks[base] = words.x;
+    dst_blocks[base + 1u] = words.y;
+    dst_blocks[base + 2u] = words.z;
+}
+
 kernel void cs_encode_12bpp_v1_texture(
     texture2d<float, access::read> src_tex [[texture(0)]],
     device uint* dst_blocks [[buffer(0)]],

@@ -74,7 +74,7 @@ impl Render for Control {
             .child(format!("Platform: {}  |  GPUI 0.3.0", std::env::consts::OS))
             .child(self.platform_status.clone())
             .child(format!(
-                "Peer: {}  |  video 47000 / control 47001",
+                "Peer: {}  |  video 47000 / control 47001 / input 47002",
                 self.peer
             ))
             .child("MTU 16000 · UDP 15972 B · pacing catch-up 20 us")
@@ -293,10 +293,26 @@ fn run_app(platform_status: String, runtime: Option<Arc<Runtime>>) {
                 std::env::consts::OS
             );
             let start = Instant::now();
+            let animate = std::env::var_os("UUELITE_ANIMATE").is_some();
+            let poll_interval = if animate || smoke_secs.is_some() {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_millis(1000)
+            };
+            #[derive(PartialEq, Eq)]
+            struct UiDigest {
+                enabled: bool,
+                connected: bool,
+                session: u32,
+                frames: u64,
+                presented: u64,
+                nacks: u64,
+                errors: u64,
+                replaced: u64,
+            }
+            let mut last_digest: Option<UiDigest> = None;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
+                cx.background_executor().timer(poll_interval).await;
                 if smoke_secs.is_some_and(|s| start.elapsed().as_secs() >= s)
                     && let Some(rt) = &poll_runtime
                 {
@@ -313,7 +329,31 @@ fn run_app(platform_status: String, runtime: Option<Arc<Runtime>>) {
                     });
                     break;
                 }
-                let _ = view.update(cx, |_, _, cx| cx.notify());
+                // On an idle desktop (no UUELITE_ANIMATE), avoid repainting the control window
+                // when counters/state have not changed; otherwise GPUI repaints re-trigger
+                // ScreenCaptureKit and keep the 4K pipeline awake at the timer rate.
+                let should_notify = if animate {
+                    true
+                } else if let Some(rt) = &poll_runtime {
+                    let digest = UiDigest {
+                        enabled: rt.enabled.load(Ordering::Relaxed),
+                        connected: rt.connected.load(Ordering::Relaxed),
+                        session: rt.session.load(Ordering::Relaxed),
+                        frames: rt.frames.load(Ordering::Relaxed),
+                        presented: rt.presented.load(Ordering::Relaxed),
+                        nacks: rt.nacks.load(Ordering::Relaxed),
+                        errors: rt.errors.load(Ordering::Relaxed),
+                        replaced: rt.replaced.load(Ordering::Relaxed),
+                    };
+                    let changed = last_digest.as_ref() != Some(&digest);
+                    last_digest = Some(digest);
+                    changed
+                } else {
+                    false
+                };
+                if should_notify {
+                    let _ = view.update(cx, |_, _, cx| cx.notify());
+                }
             }
         })
         .detach();

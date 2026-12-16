@@ -39,7 +39,7 @@ struct EncodeParams {
 pub struct MetalCodecEncoder {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    pso_texture: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pso_r32uint: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pso_packed: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     texture_cache: CVMetalTextureCache,
     device_name: String,
@@ -56,15 +56,15 @@ impl MetalCodecEncoder {
         let library = device
             .newLibraryWithSource_options_error(&source, None)
             .map_err(|e| format!("MSL compile failed: {e}"))?;
-        let fn_tex = library
-            .newFunctionWithName(&NSString::from_str("cs_encode_12bpp_v1_texture"))
-            .ok_or("Missing cs_encode_12bpp_v1_texture")?;
+        let fn_r32 = library
+            .newFunctionWithName(&NSString::from_str("cs_encode_12bpp_v1_r32uint"))
+            .ok_or("Missing cs_encode_12bpp_v1_r32uint")?;
         let fn_packed = library
             .newFunctionWithName(&NSString::from_str("cs_encode_12bpp_v1_packed_rgb10a2"))
             .ok_or("Missing cs_encode_12bpp_v1_packed_rgb10a2")?;
-        let pso_texture = device
-            .newComputePipelineStateWithFunction_error(&fn_tex)
-            .map_err(|e| format!("PSO texture failed: {e}"))?;
+        let pso_r32uint = device
+            .newComputePipelineStateWithFunction_error(&fn_r32)
+            .map_err(|e| format!("PSO r32uint failed: {e}"))?;
         let pso_packed = device
             .newComputePipelineStateWithFunction_error(&fn_packed)
             .map_err(|e| format!("PSO packed failed: {e}"))?;
@@ -76,7 +76,7 @@ impl MetalCodecEncoder {
         Ok(Self {
             device,
             queue,
-            pso_texture,
+            pso_r32uint,
             pso_packed,
             texture_cache,
             device_name,
@@ -100,7 +100,7 @@ impl MetalCodecEncoder {
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, Box<dyn std::error::Error>> {
         let desc = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat::BGR10A2Unorm,
+                MTLPixelFormat::R32Uint,
                 width as usize,
                 height as usize,
                 false,
@@ -110,7 +110,7 @@ impl MetalCodecEncoder {
         let tex = self
             .device
             .newTextureWithDescriptor(&desc)
-            .ok_or("Failed to allocate BGR10A2Unorm texture")?;
+            .ok_or("Failed to allocate R32Uint texture")?;
         let region = MTLRegion {
             origin: MTLOrigin { x: 0, y: 0, z: 0 },
             size: MTLSize {
@@ -147,7 +147,7 @@ impl MetalCodecEncoder {
         let enc = cmd
             .computeCommandEncoder()
             .ok_or("Failed to create MTLComputeCommandEncoder")?;
-        enc.setComputePipelineState(&self.pso_texture);
+        enc.setComputePipelineState(&self.pso_r32uint);
         unsafe {
             enc.setTexture_atIndex(Some(tex), 0);
             enc.setBuffer_offset_atIndex(Some(dst), 0, 0);
@@ -262,7 +262,7 @@ impl MetalCodecEncoder {
         let bind_start = Instant::now();
         let cv_tex = self
             .texture_cache
-            .create_texture_from_image(pixel, MTLPixelFormat::BGR10A2Unorm.0, width, height, 0)
+            .create_texture_from_image(pixel, MTLPixelFormat::R32Uint.0, width, height, 0)
             .map_err(|code| format!("CVMetalTextureCacheCreateTextureFromImage failed: {code}"))?;
         let raw_mtl = cv_tex.texture();
         if raw_mtl.is_null() {
@@ -285,6 +285,38 @@ pub struct MetalEncodeSlot(Retained<ProtocolObject<dyn MTLBuffer>>);
 // synchronized by command buffer completion.
 unsafe impl Send for MetalEncodeSlot {}
 
+/// Immutable GPU-completed encoded frame backed directly by a shared `MTLBuffer` slot.
+/// Automatically recycles the underlying `MTLBuffer` back to `free_tx` when all `Arc`
+/// references (mailbox, active TX, and NACK retransmit ring) drop.
+pub struct SharedMetalSlot {
+    slot: Option<MetalEncodeSlot>,
+    frame_bytes: usize,
+    free_tx: std::sync::mpsc::SyncSender<MetalEncodeSlot>,
+}
+
+// After `cmd.waitUntilCompleted()`, the buffer contents are immutable until `Drop`
+// returns the slot to the encoder pool.
+unsafe impl Send for SharedMetalSlot {}
+unsafe impl Sync for SharedMetalSlot {}
+
+impl AsRef<[u8]> for SharedMetalSlot {
+    fn as_ref(&self) -> &[u8] {
+        let slot = self.slot.as_ref().expect("slot present until Drop");
+        unsafe {
+            let ptr = slot.0.contents().as_ptr().cast::<u8>();
+            std::slice::from_raw_parts(ptr, self.frame_bytes)
+        }
+    }
+}
+
+impl Drop for SharedMetalSlot {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let _ = self.free_tx.send(slot);
+        }
+    }
+}
+
 /// In-flight asynchronous Metal 12 bpp encode command buffer and its retained texture/output slot.
 pub struct PendingMetalEncode {
     cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
@@ -296,15 +328,25 @@ pub struct PendingMetalEncode {
 unsafe impl Send for PendingMetalEncode {}
 
 impl PendingMetalEncode {
-    /// Block until GPU encoding finishes, returning the encoded slice and GPU execution time in ms.
-    pub fn wait_completed(&self) -> Result<(&[u8], f64), String> {
+    /// Block until GPU encoding finishes, returning an immutable zero-copy `SharedMetalSlot`
+    /// and GPU execution time in ms. Drops the command buffer and `CVMetalTexture` immediately.
+    pub fn wait_completed_zero_copy(
+        self,
+        free_tx: std::sync::mpsc::SyncSender<MetalEncodeSlot>,
+    ) -> (SharedMetalSlot, f64) {
         self.cmd.waitUntilCompleted();
         let gpu_ms = (self.cmd.GPUEndTime() - self.cmd.GPUStartTime()) * 1000.0;
-        let bytes = unsafe {
-            let ptr = self.slot.0.contents().as_ptr().cast::<u8>();
-            std::slice::from_raw_parts(ptr, self.frame_bytes)
-        };
-        Ok((bytes, gpu_ms))
+        let Self {
+            slot, frame_bytes, ..
+        } = self;
+        (
+            SharedMetalSlot {
+                slot: Some(slot),
+                frame_bytes,
+                free_tx,
+            },
+            gpu_ms,
+        )
     }
 
     /// Release the command buffer and `CVMetalTexture`, returning the output slot for reuse.
@@ -352,11 +394,12 @@ impl LiveMetalEncoder {
     }
 
     /// Submit a live ScreenCaptureKit `l10r` `CVPixelBuffer` zero-copy to the Metal command queue
-    /// without blocking on GPU completion.
-    pub fn submit_l10r(
+    /// without blocking on GPU completion, encoding only the specified `(row_start, row_count, block_base)` runs.
+    pub fn submit_l10r_runs(
         &self,
         pixel: &CVPixelBuffer,
         slot: MetalEncodeSlot,
+        runs: &[(u32, u32, u32)],
     ) -> Result<PendingMetalEncode, (String, MetalEncodeSlot)> {
         let width = pixel.width();
         let height = pixel.height();
@@ -365,7 +408,7 @@ impl LiveMetalEncoder {
         }
         let cv_tex = match self.encoder.texture_cache.create_texture_from_image(
             pixel,
-            MTLPixelFormat::BGR10A2Unorm.0,
+            MTLPixelFormat::R32Uint.0,
             width,
             height,
             0,
@@ -391,38 +434,43 @@ impl LiveMetalEncoder {
         // Borrowed +0 pointer valid for the lifetime of `cv_tex` (retained inside PendingMetalEncode).
         let mtl_tex: &ProtocolObject<dyn MTLTexture> =
             unsafe { &*(raw_mtl as *const ProtocolObject<dyn MTLTexture>) };
-        enc.setComputePipelineState(&self.encoder.pso_texture);
+        enc.setComputePipelineState(&self.encoder.pso_r32uint);
         unsafe {
             enc.setTexture_atIndex(Some(mtl_tex), 0);
             enc.setBuffer_offset_atIndex(Some(&*slot.0), 0, 0);
         }
         let blocks_per_row = self.width / BLOCK_PIXELS as u32;
-        let params = EncodeParams {
-            width: self.width,
-            blocks_per_row,
-            row_start: 0,
-            row_count: self.height,
-            block_base: 0,
-        };
-        unsafe {
-            enc.setBytes_length_atIndex(
-                NonNull::from(&params).cast(),
-                std::mem::size_of::<EncodeParams>(),
-                1,
+        for &(row_start, row_count, block_base) in runs {
+            if row_count == 0 {
+                continue;
+            }
+            let params = EncodeParams {
+                width: self.width,
+                blocks_per_row,
+                row_start,
+                row_count,
+                block_base,
+            };
+            unsafe {
+                enc.setBytes_length_atIndex(
+                    NonNull::from(&params).cast(),
+                    std::mem::size_of::<EncodeParams>(),
+                    1,
+                );
+            }
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: blocks_per_row as usize,
+                    height: row_count as usize,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                },
             );
         }
-        enc.dispatchThreads_threadsPerThreadgroup(
-            MTLSize {
-                width: blocks_per_row as usize,
-                height: self.height as usize,
-                depth: 1,
-            },
-            MTLSize {
-                width: 32,
-                height: 4,
-                depth: 1,
-            },
-        );
         enc.endEncoding();
         cmd.commit();
         Ok(PendingMetalEncode {
@@ -655,6 +703,7 @@ pub fn run_live_probe() -> Result<(), Box<dyn std::error::Error>> {
         live_parity_checked: bool,
         live_parity_mismatched_words: usize,
         live_strict_decode_errors: usize,
+        dirty_samples: Vec<serde_json::Value>,
     }
     // Accessed strictly under Mutex inside ScreenCaptureKit callback.
     unsafe impl Send for LiveState {}
@@ -678,6 +727,7 @@ pub fn run_live_probe() -> Result<(), Box<dyn std::error::Error>> {
         live_parity_checked: false,
         live_parity_mismatched_words: 0,
         live_strict_decode_errors: 0,
+        dirty_samples: Vec::new(),
     }));
 
     struct LiveHandler(Arc<Mutex<LiveState>>);
@@ -694,6 +744,26 @@ pub fn run_live_probe() -> Result<(), Box<dyn std::error::Error>> {
             let Ok(mut st) = self.0.lock() else {
                 return;
             };
+            if st.dirty_samples.len() < 5 {
+                if let Some(info) = sample.frame_info() {
+                    let rects: Vec<[f64; 4]> = info
+                        .dirty_rects
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|r| [r.origin.x, r.origin.y, r.size.width, r.size.height])
+                        .collect();
+                    let cr = info
+                        .content_rect
+                        .map(|r| [r.origin.x, r.origin.y, r.size.width, r.size.height]);
+                    st.dirty_samples.push(serde_json::json!({
+                        "pixel_size": [pixel.width(), pixel.height()],
+                        "scale_factor": info.scale_factor,
+                        "content_scale": info.content_scale,
+                        "content_rect": cr,
+                        "dirty_rects": rects,
+                    }));
+                }
+            }
             let idx = st.slot_idx % st.slots.len();
             st.slot_idx += 1;
             let res = {
@@ -791,6 +861,7 @@ pub fn run_live_probe() -> Result<(), Box<dyn std::error::Error>> {
         "cvmetal_bind_us": stats_us(st.bind_us.clone()),
         "metal_encode_32slices_gpu_us": stats_us(st.gpu_us.clone()),
         "metal_encode_32slices_wall_us": stats_us(st.wall_us.clone()),
+        "dirty_rect_samples": st.dirty_samples,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
 

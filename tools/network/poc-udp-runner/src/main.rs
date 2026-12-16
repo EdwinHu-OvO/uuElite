@@ -557,8 +557,9 @@ fn receiver(args: &[String]) -> io::Result<()> {
                     random ^= random << 8;
                     if drop_permille > 0 && (random % 1000) < drop_permille {
                         dropped += 1;
-                    } else if let ReceiveEvent::FrameComplete { frame_id, payload } =
-                        receiver.on_datagram(&buffer[..length], now)
+                    } else if let ReceiveEvent::FrameComplete {
+                        frame_id, payload, ..
+                    } = receiver.on_datagram(&buffer[..length], now)
                     {
                         completed += 1;
                         max_completed_frame_id = Some(

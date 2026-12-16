@@ -3,6 +3,8 @@ mod capture;
 #[cfg(target_os = "macos")]
 mod codec;
 #[cfg(target_os = "macos")]
+mod input;
+#[cfg(target_os = "macos")]
 mod streaming;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

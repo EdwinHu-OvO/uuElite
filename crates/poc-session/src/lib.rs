@@ -13,13 +13,16 @@ use std::{
 };
 use stream_codec::{slice_geometries, SliceGeometry, BLOCK_BYTES, BLOCK_PIXELS};
 use stream_core::{
-    packetize_slice_into, Pacer, PackedFrameBuffer, PacketizerConfig, ReceiveEvent, Receiver,
-    ReceiverConfig, SendRing, SliceMetadata, StoredFrame,
+    full_slice_mask, packetize_slice_into, Pacer, PackedFrameBuffer, PacketizerConfig,
+    ReceiveEvent, Receiver, ReceiverConfig, SendRing, SliceMetadata, StoredFrame,
 };
 use stream_protocol::{
-    CodecMode, HelloPayload, MessageType, NackPayload, PacketHeader, PacketRef, PixelFormat,
-    HEADER_LEN, HELLO_LEN, NACK_LEN,
+    CodecMode, FrameMetaPayload, HelloPayload, MessageType, MouseInputPayload, NackPayload,
+    PacketHeader, PacketRef, PixelFormat, FLAG_PARTIAL_FRAME, FLAG_RETRANSMISSION, FRAME_META_LEN,
+    HEADER_LEN, HELLO_FLAG_NACK, HELLO_FLAG_PARTIAL_SLICES, HELLO_LEN, MOUSE_INPUT_LEN, NACK_LEN,
 };
+
+pub const INPUT_PORT: u16 = 47002;
 
 pub const WIDTH: usize = 1920;
 pub const HEIGHT: usize = 1080;
@@ -185,7 +188,7 @@ impl StreamProfile {
             protocol_version: 1,
             codec: self.codec,
             pixel_format: self.pixel_format,
-            flags: 1,
+            flags: HELLO_FLAG_NACK | HELLO_FLAG_PARTIAL_SLICES,
             width: self.width,
             height: self.height,
             fps_num: self.fps_num,
@@ -195,6 +198,27 @@ impl StreamProfile {
             max_udp_payload: MAX_UDP as u16,
             max_catchup_us: 20,
         }
+    }
+
+    #[inline]
+    pub fn full_slice_mask(&self) -> u32 {
+        full_slice_mask(self.slices)
+    }
+
+    pub fn bytes_for_slice_mask(&self, slice_mask: u32) -> usize {
+        self.slice_geoms
+            .iter()
+            .filter(|g| (slice_mask & (1u32 << g.slice_id)) != 0)
+            .map(|g| g.byte_len)
+            .sum()
+    }
+
+    pub fn packets_for_slice_mask(&self, slice_mask: u32) -> u64 {
+        self.slice_geoms
+            .iter()
+            .filter(|g| (slice_mask & (1u32 << g.slice_id)) != 0)
+            .map(|g| g.byte_len.div_ceil(MAX_PAYLOAD) as u64)
+            .sum()
     }
 
     #[inline]
@@ -225,6 +249,7 @@ pub struct Frame {
     pub at: Instant,
     pub id: u32,
     pub session: u32,
+    pub slice_mask: u32,
 }
 
 /// Pre-packetized frame handed off from the capture/encode producer to the network pacer thread.
@@ -233,6 +258,66 @@ pub struct ReadyTxFrame {
     pub stored: Arc<StoredFrame>,
     pub at: Instant,
     pub session: u32,
+}
+
+/// Platform-owned immutable encoded frame backing (e.g. a shared Metal buffer slot on macOS)
+/// that can be scattered directly into UDP packets without an intermediate full-frame CPU copy.
+pub trait FrameBacking: AsRef<[u8]> + Send + Sync + 'static {}
+impl<T: AsRef<[u8]> + Send + Sync + 'static> FrameBacking for T {}
+
+/// Zero-copy encoded frame handed from GPU retire thread to network TX thread.
+pub struct ZeroCopyTxFrame {
+    pub backing: Arc<dyn FrameBacking>,
+    pub at: Instant,
+    pub session: u32,
+    pub slice_mask: u32,
+}
+
+/// Maximum number of packets transmitted in a single batched video syscall.
+pub const MAX_TX_BATCH: usize = 32;
+
+/// Borrowed scatter-gather view of one wire packet (`header` + `payload`).
+#[derive(Clone, Copy)]
+pub struct PacketSlice<'a> {
+    pub header: &'a [u8; HEADER_LEN],
+    pub payload: &'a [u8],
+}
+
+/// Platform-injectable batched UDP video transport (default: per-packet `UdpSocket::send`;
+/// macOS overrides with zero-copy `sendmsg_x` scatter-gather).
+pub trait VideoTransport: Send {
+    fn send_batch(&mut self, packets: &[PacketSlice<'_>]) -> io::Result<usize>;
+}
+
+/// Default safe `VideoTransport` backed by a connected `UdpSocket`.
+pub struct UdpVideoTransport {
+    socket: UdpSocket,
+    scratch: Vec<u8>,
+}
+
+impl UdpVideoTransport {
+    pub fn new(socket: UdpSocket) -> Self {
+        Self {
+            socket,
+            scratch: vec![0u8; MAX_UDP],
+        }
+    }
+}
+
+impl VideoTransport for UdpVideoTransport {
+    fn send_batch(&mut self, packets: &[PacketSlice<'_>]) -> io::Result<usize> {
+        let mut sent = 0usize;
+        for pkt in packets {
+            let total = HEADER_LEN + pkt.payload.len();
+            self.scratch[..HEADER_LEN].copy_from_slice(pkt.header);
+            self.scratch[HEADER_LEN..total].copy_from_slice(pkt.payload);
+            if send(&self.socket, &self.scratch[..total])? == 0 {
+                break;
+            }
+            sent += 1;
+        }
+        Ok(sent)
+    }
 }
 
 #[derive(Default)]
@@ -311,12 +396,14 @@ pub struct Runtime {
     pub errors: AtomicU64,
     status: Mutex<Status>,
     latencies: Mutex<Latencies>,
-    latest: Mutex<Option<Frame>>,
+    latest: Mutex<VecDeque<Frame>>,
     latest_tx: Mutex<Option<ReadyTxFrame>>,
+    latest_zc: Mutex<Option<ZeroCopyTxFrame>>,
     latest_ready: Condvar,
     pool: Mutex<Vec<Vec<u8>>>,
     packed_pool: Mutex<Vec<Vec<u8>>>,
     next_tx_fid: AtomicU32,
+    pending_dirty_mask: AtomicU32,
     start: Instant,
 }
 
@@ -354,12 +441,14 @@ impl Runtime {
                 ..Status::default()
             }),
             latencies: Mutex::new(Latencies::default()),
-            latest: Mutex::new(None),
+            latest: Mutex::new(VecDeque::with_capacity(4)),
             latest_tx: Mutex::new(None),
+            latest_zc: Mutex::new(None),
             latest_ready: Condvar::new(),
             pool: Mutex::new(Vec::with_capacity(4)),
             packed_pool: Mutex::new(Vec::with_capacity(5)),
             next_tx_fid: AtomicU32::new(0),
+            pending_dirty_mask: AtomicU32::new(u32::MAX),
             start: Instant::now(),
         })
     }
@@ -524,6 +613,73 @@ impl Runtime {
         self.latest_tx.lock().unwrap().take()
     }
 
+    /// Merge dirty slices back into the pending accumulator (called when a frame is skipped,
+    /// replaced, or dropped so no dirty region is ever lost).
+    pub fn accumulate_dirty_mask(&self, mask: u32) {
+        if mask != 0 {
+            self.pending_dirty_mask.fetch_or(mask, Ordering::AcqRel);
+        }
+    }
+
+    /// Atomically consume all accumulated dirty slices that must be included in the next encode.
+    pub fn take_pending_dirty_mask(&self) -> u32 {
+        self.pending_dirty_mask.swap(0, Ordering::AcqRel)
+    }
+
+    /// Publish a GPU-encoded frame without copying its payload into CPU packet buffers.
+    pub fn publish_zero_copy_frame(
+        &self,
+        profile: &StreamProfile,
+        session: u32,
+        at: Instant,
+        backing: Arc<dyn FrameBacking>,
+        slice_mask: u32,
+    ) -> Result<(), String> {
+        let len = backing.as_ref().as_ref().len();
+        if len != profile.frame_bytes {
+            return Err(format!(
+                "zero-copy frame size {len} != expected {}",
+                profile.frame_bytes
+            ));
+        }
+        let tx = ZeroCopyTxFrame {
+            backing,
+            at,
+            session,
+            slice_mask,
+        };
+        let old = {
+            let _lock = self.latest.lock().unwrap();
+            let old = self.latest_zc.lock().unwrap().replace(tx);
+            self.latest_ready.notify_one();
+            old
+        };
+        if let Some(old) = old {
+            self.replaced.fetch_add(1, Ordering::Relaxed);
+            self.accumulate_dirty_mask(old.slice_mask);
+        }
+        Ok(())
+    }
+
+    pub fn take_zc(&self) -> Option<ZeroCopyTxFrame> {
+        self.latest_zc.lock().unwrap().take()
+    }
+
+    pub fn take_zc_wait(&self, timeout: Duration) -> Option<ZeroCopyTxFrame> {
+        if let Some(tx) = self.latest_zc.lock().unwrap().take() {
+            return Some(tx);
+        }
+        let guard = self.latest.lock().unwrap();
+        if let Some(tx) = self.latest_zc.lock().unwrap().take() {
+            return Some(tx);
+        }
+        if self.quit.load(Ordering::Acquire) {
+            return None;
+        }
+        let _ = self.latest_ready.wait_timeout(guard, timeout).unwrap();
+        self.latest_zc.lock().unwrap().take()
+    }
+
     pub fn record_capture(&self, at: Instant) {
         sample(
             &mut self.latencies.lock().unwrap().capture_copy,
@@ -540,34 +696,45 @@ impl Runtime {
     }
 
     pub fn publish(&self, frame: Frame) {
-        let old = {
-            let mut slot = self.latest.lock().unwrap();
-            let old = slot.replace(frame);
+        let full_mask = self.active_profile().full_slice_mask();
+        let is_full = frame.slice_mask == 0 || (frame.slice_mask & full_mask) == full_mask;
+        let mut evicted = Vec::new();
+        {
+            let mut q = self.latest.lock().unwrap();
+            if is_full {
+                evicted.extend(q.drain(..));
+            } else {
+                while q.len() >= 4 {
+                    if let Some(old) = q.pop_front() {
+                        evicted.push(old);
+                    }
+                }
+            }
+            q.push_back(frame);
             self.latest_ready.notify_one();
-            old
-        };
-        if let Some(old) = old {
+        }
+        for old in evicted {
             self.replaced.fetch_add(1, Ordering::Relaxed);
             self.recycle(old.bytes);
         }
     }
 
     pub fn take(&self) -> Option<Frame> {
-        self.latest.lock().unwrap().take()
+        self.latest.lock().unwrap().pop_front()
     }
 
-    /// Pop the latest frame immediately, or block on the mailbox condvar until a frame
+    /// Pop the next frame immediately, or block on the mailbox condvar until a frame
     /// arrives, a state change wakes waiters, or `timeout` elapses.
     pub fn take_wait(&self, timeout: Duration) -> Option<Frame> {
-        let mut slot = self.latest.lock().unwrap();
-        if let Some(frame) = slot.take() {
+        let mut q = self.latest.lock().unwrap();
+        if let Some(frame) = q.pop_front() {
             return Some(frame);
         }
         if self.quit.load(Ordering::Acquire) {
             return None;
         }
-        let (mut slot, _) = self.latest_ready.wait_timeout(slot, timeout).unwrap();
-        slot.take()
+        let (mut q, _) = self.latest_ready.wait_timeout(q, timeout).unwrap();
+        q.pop_front()
     }
 
     /// Wait for a mailbox or state-change notification without consuming a queued frame.
@@ -580,21 +747,24 @@ impl Runtime {
     }
 
     pub fn clear(&self) {
-        let (old, old_tx) = {
-            let mut slot = self.latest.lock().unwrap();
-            let old = slot.take();
+        let (old_frames, old_tx, old_zc) = {
+            let mut q = self.latest.lock().unwrap();
+            let old_frames: Vec<Frame> = q.drain(..).collect();
             let old_tx = self.latest_tx.lock().unwrap().take();
+            let old_zc = self.latest_zc.lock().unwrap().take();
             self.connected.store(false, Ordering::Release);
             self.session.store(0, Ordering::Release);
+            self.pending_dirty_mask.store(u32::MAX, Ordering::Release);
             self.latest_ready.notify_all();
-            (old, old_tx)
+            (old_frames, old_tx, old_zc)
         };
-        if let Some(f) = old {
+        for f in old_frames {
             self.recycle(f.bytes);
         }
         if let Some(tx) = old_tx {
             self.recycle_stored_frame(tx.stored);
         }
+        drop(old_zc);
     }
 
     pub fn fail(&self, error: impl ToString) {
@@ -747,6 +917,56 @@ fn encode_nack(session: u32, nack: NackPayload) -> [u8; HEADER_LEN + NACK_LEN] {
     b
 }
 
+pub fn encode_mouse_input(
+    session: u32,
+    input: MouseInputPayload,
+) -> [u8; HEADER_LEN + MOUSE_INPUT_LEN] {
+    let mut b = [0u8; HEADER_LEN + MOUSE_INPUT_LEN];
+    let mut h = PacketHeader::new(MessageType::MouseInput, MOUSE_INPUT_LEN).unwrap();
+    h.session_id = session;
+    h.config_epoch = 1;
+    h.encode(&mut b).unwrap();
+    input.encode(&mut b[HEADER_LEN..]).unwrap();
+    b
+}
+
+pub fn decode_mouse_input(datagram: &[u8], expected_session: u32) -> Option<MouseInputPayload> {
+    if expected_session == 0 {
+        return None;
+    }
+    let p = PacketRef::decode(datagram).ok()?;
+    if p.header.msg_type != MessageType::MouseInput
+        || p.header.session_id != expected_session
+        || p.header.config_epoch != 1
+    {
+        return None;
+    }
+    MouseInputPayload::decode(p.payload).ok()
+}
+
+fn encode_frame_meta_parts(
+    session: u32,
+    frame_id: u32,
+    slice_mask: u32,
+    now_us: u64,
+) -> ([u8; HEADER_LEN], [u8; FRAME_META_LEN]) {
+    let mut hdr = [0u8; HEADER_LEN];
+    let mut h = PacketHeader::new(MessageType::FrameMeta, FRAME_META_LEN).unwrap();
+    h.session_id = session;
+    h.config_epoch = 1;
+    h.frame_id = frame_id;
+    h.tx_timestamp_us = now_us;
+    h.encode(&mut hdr).unwrap();
+    let mut payload = [0u8; FRAME_META_LEN];
+    FrameMetaPayload {
+        frame_id,
+        slice_mask,
+    }
+    .encode(&mut payload)
+    .unwrap();
+    (hdr, payload)
+}
+
 fn decode_valid_hello(p: PacketRef<'_>) -> Option<StreamProfile> {
     if p.header.session_id == 0 || p.header.config_epoch != 1 {
         return None;
@@ -779,23 +999,122 @@ fn new_session() -> io::Result<u32> {
     Ok(u32::from_ne_bytes(b).max(1))
 }
 
+fn pace_wait(target: Instant) {
+    let now = Instant::now();
+    if now >= target {
+        return;
+    }
+    let rem = target.duration_since(now);
+    // Avoid busy-spinning P-cores on Apple Silicon: sleep directly when remaining
+    // batch interval is >= 40 us and let Pacer absorb sub-40 us scheduling jitter.
+    if rem >= Duration::from_micros(40) {
+        std::thread::sleep(rem - Duration::from_micros(20));
+    }
+}
+
+struct ZeroCopyRing {
+    frames: VecDeque<(u32, u64, u32, Arc<dyn FrameBacking>)>,
+}
+
+impl ZeroCopyRing {
+    fn new() -> Self {
+        Self {
+            frames: VecDeque::with_capacity(4),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        frame_id: u32,
+        now_us: u64,
+        slice_mask: u32,
+        backing: Arc<dyn FrameBacking>,
+    ) {
+        if self.frames.len() == stream_core::MAX_RETAINED_FRAMES {
+            self.frames.pop_front();
+        }
+        self.frames
+            .push_back((frame_id, now_us, slice_mask, backing));
+    }
+
+    fn find(&self, frame_id: u32) -> Option<(u64, u32, &Arc<dyn FrameBacking>)> {
+        self.frames
+            .iter()
+            .find(|(fid, _, _, _)| *fid == frame_id)
+            .map(|(_, ts, mask, b)| (*ts, *mask, b))
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn encode_video_header(
+    sid: u32,
+    frame_id: u32,
+    slice_id: u8,
+    pkt_idx: u8,
+    slice_pkt_count: u8,
+    payload_len: usize,
+    tx_timestamp_us: u64,
+    flags: u16,
+) -> [u8; HEADER_LEN] {
+    let mut buf = [0u8; HEADER_LEN];
+    let header = PacketHeader {
+        msg_type: MessageType::VideoData,
+        flags,
+        session_id: sid,
+        config_epoch: 1,
+        payload_len: payload_len as u16,
+        frame_id,
+        slice_id,
+        pkt_idx,
+        slice_pkt_count,
+        tx_timestamp_us,
+    };
+    header.encode(&mut buf).expect("valid video header");
+    buf
+}
+
 pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
-    sockets.control.set_nonblocking(true)?;
+    sender_with_transport(
+        runtime,
+        sockets.control,
+        UdpVideoTransport::new(sockets.video),
+    )
+}
+
+pub fn sender_with_transport<T: VideoTransport>(
+    runtime: Arc<Runtime>,
+    control: UdpSocket,
+    mut video: T,
+) -> io::Result<()> {
+    control.set_nonblocking(true)?;
     let profile = runtime.active_profile();
     let expected_hello = profile.to_hello();
     let staleness_limit = profile.frame_staleness_limit();
-    let use_prepacked_tx = profile.codec == CodecMode::Block12bppV1;
+    let use_zero_copy_tx = profile.codec == CodecMode::Block12bppV1;
+    let tx_batch: usize = std::env::var("UUELITE_TX_BATCH")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(25)
+        .clamp(1, MAX_TX_BATCH);
 
     let start = Instant::now();
     let mut sid = 0;
     let mut ring = SendRing::new();
+    let mut zc_ring = ZeroCopyRing::new();
     let mut sent_masks = VecDeque::<(u32, [u64; 32], Instant)>::new();
     let mut last_peer = Instant::now();
+    let mut last_tx_at = start - TIMEOUT;
     let mut last_hello = start - TIMEOUT;
     let mut last_beat = last_hello;
     let mut generation = runtime.reconnect.load(Ordering::Relaxed);
     let mut buffer = [0; MAX_UDP];
     let mut fid = 0u32;
+    let catchup_us = if tx_batch >= 8 { 100 } else { 20 };
     let mut pacer = Pacer::new(
         std::env::var("UUELITE_PACING_MBPS")
             .ok()
@@ -803,7 +1122,7 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
             .unwrap_or(profile.default_pacing_mbps)
             .clamp(500, 2200)
             * 1_000_000,
-        20,
+        catchup_us,
     );
     let mut ranges = Vec::with_capacity(profile.total_packets as usize);
 
@@ -816,18 +1135,17 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
                 || generation != next_generation
                 || now.duration_since(last_peer) > TIMEOUT)
         {
-            let _ = sockets
-                .control
-                .send(&encode_empty(MessageType::Goodbye, sid));
+            let _ = control.send(&encode_empty(MessageType::Goodbye, sid));
             sid = 0;
             runtime.clear();
             ring = SendRing::new();
+            zc_ring.clear();
             sent_masks.clear();
             runtime.state(if enabled { "Reconnecting" } else { "Stopped" });
         }
         generation = next_generation;
         if !enabled {
-            std::thread::sleep(Duration::from_millis(5));
+            runtime.wait_wakeup(Duration::from_millis(50));
             continue;
         }
         if sid == 0 {
@@ -840,24 +1158,24 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
             && now.duration_since(last_hello) > Duration::from_millis(200)
         {
             send(
-                &sockets.control,
+                &control,
                 &encode_hello_for(MessageType::Hello, sid, expected_hello),
             )?;
             last_hello = now;
         }
         if now.duration_since(last_beat) > Duration::from_millis(250) {
-            let _ = sockets
-                .control
-                .send(&encode_empty(MessageType::Heartbeat, sid));
+            let _ = control.send(&encode_empty(MessageType::Heartbeat, sid));
             last_beat = now;
         }
         sender_control(
             &runtime,
-            &sockets,
+            &control,
+            &mut video,
             &mut buffer,
             sid,
             &profile,
             &ring,
+            &zc_ring,
             &mut sent_masks,
             &mut last_peer,
             &mut pacer,
@@ -869,103 +1187,264 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
             if let Some(tx) = runtime.take_tx() {
                 runtime.recycle_stored_frame(tx.stored);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            let _ = runtime.take_zc();
+            runtime.wait_wakeup(Duration::from_millis(20));
             continue;
         }
 
-        let (stored, frame_at, frame_id) = if use_prepacked_tx {
-            let Some(tx) = runtime.take_tx_wait(Duration::from_millis(1)) else {
-                continue;
-            };
-            if tx.session != sid || tx.at.elapsed() > staleness_limit {
-                runtime.recycle_stored_frame(tx.stored);
-                continue;
-            }
-            let fid_cur = tx.stored.frame_id;
-            (tx.stored, tx.at, fid_cur)
+        // Wait briefly (2 ms) right after transmitting a frame so trailing NACKs are served
+        // immediately, then back off to 100 ms when the desktop is idle to minimize CPU wakeups.
+        let wait_timeout = if last_tx_at.elapsed() < Duration::from_millis(50) {
+            Duration::from_millis(2)
         } else {
-            let Some(frame) = runtime.take_wait(Duration::from_millis(1)) else {
-                continue;
-            };
-            if frame.session != sid
-                || frame.bytes.len() != profile.frame_bytes
-                || frame.at.elapsed() > staleness_limit
-            {
-                runtime.recycle(frame.bytes);
-                continue;
-            }
-            let frame_at = frame.at;
-            fid = fid.wrapping_add(1);
-            let cap = profile.frame_bytes + profile.total_packets as usize * HEADER_LEN;
-            let mut packed = PackedFrameBuffer {
-                datagrams: runtime.take_packed_storage(cap),
-                ranges: std::mem::take(&mut ranges),
-            };
-            packed.clear();
-            let now_us = start.elapsed().as_micros() as u64;
-            for g in &profile.slice_geoms {
-                let slice = &frame.bytes[g.byte_offset..g.byte_offset + g.byte_len];
-                packetize_slice_into(
-                    SliceMetadata {
-                        frame_id: fid,
-                        session_id: sid,
-                        config_epoch: 1,
-                        slice_id: g.slice_id as u8,
-                        now_us,
-                    },
-                    slice,
-                    PacketizerConfig::default(),
-                    &mut packed,
-                )
-                .map_err(|e| io::Error::other(format!("packetize: {e:?}")))?;
-            }
-            runtime.recycle(frame.bytes);
-            let stored = Arc::new(StoredFrame::from_packed_buffer(
-                fid,
-                packed.datagrams,
-                &packed.ranges,
-            ));
-            ranges = packed.ranges;
-            (stored, frame_at, fid)
+            Duration::from_millis(100)
         };
+
+        if use_zero_copy_tx {
+            let Some(zc) = runtime.take_zc_wait(wait_timeout) else {
+                continue;
+            };
+            if zc.session != sid {
+                continue;
+            }
+            if zc.at.elapsed() > staleness_limit {
+                runtime.accumulate_dirty_mask(zc.slice_mask);
+                continue;
+            }
+            let full_mask = profile.full_slice_mask();
+            let slice_mask = zc.slice_mask & full_mask;
+            if slice_mask == 0 {
+                continue;
+            }
+            let is_partial = slice_mask != full_mask;
+            let expected_pkts = profile.packets_for_slice_mask(slice_mask);
+            let data_flags = if is_partial { FLAG_PARTIAL_FRAME } else { 0 };
+
+            fid = fid.wrapping_add(1);
+            let now_us = start.elapsed().as_micros() as u64;
+            let frame_at = zc.at;
+            let backing = zc.backing;
+            zc_ring.insert(fid, now_us, slice_mask, backing.clone());
+            if sent_masks.len() == stream_core::MAX_RETAINED_FRAMES {
+                sent_masks.pop_front();
+            }
+            sent_masks.push_back((fid, [0; 32], Instant::now()));
+
+            let payload_buf = backing.as_ref().as_ref();
+            let (meta_hdr, meta_pay) = encode_frame_meta_parts(sid, fid, slice_mask, now_us);
+            let mut headers = [[0u8; HEADER_LEN]; MAX_TX_BATCH];
+            let mut spans = [(0usize, 0usize); MAX_TX_BATCH];
+            let mut batch_count = 0usize;
+            let mut batch_bytes = 0usize;
+            let mut bytes = 0u64;
+            let mut packets = 0u64;
+            let mut aborted = false;
+            let mut sent_first_meta = !is_partial;
+            let last_slice_id = (31 - slice_mask.leading_zeros()) as u8;
+            let effective_batch = tx_batch.min(MAX_TX_BATCH - 2);
+
+            'slices: for g in &profile.slice_geoms {
+                let slice_id = g.slice_id as u8;
+                if (slice_mask & (1u32 << slice_id)) == 0 {
+                    continue;
+                }
+                let pkt_count = g.byte_len.div_ceil(MAX_PAYLOAD) as u8;
+                for pkt_idx in 0..pkt_count {
+                    let rel = usize::from(pkt_idx) * MAX_PAYLOAD;
+                    let plen = (g.byte_len - rel).min(MAX_PAYLOAD);
+                    headers[batch_count] = encode_video_header(
+                        sid, fid, slice_id, pkt_idx, pkt_count, plen, now_us, data_flags,
+                    );
+                    spans[batch_count] = (g.byte_offset + rel, plen);
+                    batch_bytes += HEADER_LEN + plen;
+                    batch_count += 1;
+
+                    let is_last_of_frame = slice_id == last_slice_id && pkt_idx + 1 == pkt_count;
+                    if batch_count == effective_batch || is_last_of_frame {
+                        if runtime.quit.load(Ordering::Relaxed)
+                            || !runtime.enabled.load(Ordering::Relaxed)
+                        {
+                            aborted = true;
+                            break 'slices;
+                        }
+                        let mut slices = [PacketSlice {
+                            header: &meta_hdr,
+                            payload: &meta_pay,
+                        }; MAX_TX_BATCH];
+                        let mut out_len = 0usize;
+                        let mut extra_meta_bytes = 0usize;
+                        if !sent_first_meta {
+                            slices[out_len] = PacketSlice {
+                                header: &meta_hdr,
+                                payload: &meta_pay,
+                            };
+                            out_len += 1;
+                            extra_meta_bytes += HEADER_LEN + FRAME_META_LEN;
+                            sent_first_meta = true;
+                        }
+                        for j in 0..batch_count {
+                            let (off, len) = spans[j];
+                            slices[out_len] = PacketSlice {
+                                header: &headers[j],
+                                payload: &payload_buf[off..off + len],
+                            };
+                            out_len += 1;
+                        }
+                        if is_partial && is_last_of_frame {
+                            slices[out_len] = PacketSlice {
+                                header: &meta_hdr,
+                                payload: &meta_pay,
+                            };
+                            out_len += 1;
+                            extra_meta_bytes += HEADER_LEN + FRAME_META_LEN;
+                        }
+                        let decision =
+                            pacer.schedule(Instant::now(), batch_bytes + extra_meta_bytes);
+                        pace_wait(decision.send_at);
+                        let sent = video.send_batch(&slices[..out_len])?;
+                        if sent < out_len {
+                            last_peer = Instant::now() - TIMEOUT;
+                            aborted = true;
+                            break 'slices;
+                        }
+                        packets += batch_count as u64;
+                        bytes += (batch_bytes + extra_meta_bytes) as u64;
+                        batch_count = 0;
+                        batch_bytes = 0;
+                        sender_control(
+                            &runtime,
+                            &control,
+                            &mut video,
+                            &mut buffer,
+                            sid,
+                            &profile,
+                            &ring,
+                            &zc_ring,
+                            &mut sent_masks,
+                            &mut last_peer,
+                            &mut pacer,
+                        )?;
+                    }
+                }
+            }
+            if !aborted && packets == expected_pkts {
+                runtime.frames.fetch_add(1, Ordering::Relaxed);
+                sample(
+                    &mut runtime.latencies.lock().unwrap().capture_send,
+                    frame_at.elapsed().as_secs_f64() * 1000.0,
+                );
+            } else if aborted {
+                runtime.accumulate_dirty_mask(slice_mask);
+            }
+            last_tx_at = Instant::now();
+            runtime.bytes.fetch_add(bytes, Ordering::Relaxed);
+            runtime.packets.fetch_add(packets, Ordering::Relaxed);
+            continue;
+        }
+
+        let Some(frame) = runtime.take_wait(wait_timeout) else {
+            continue;
+        };
+        if frame.session != sid
+            || frame.bytes.len() != profile.frame_bytes
+            || frame.at.elapsed() > staleness_limit
+        {
+            runtime.recycle(frame.bytes);
+            continue;
+        }
+        let frame_at = frame.at;
+        fid = fid.wrapping_add(1);
+        let cap = profile.frame_bytes + profile.total_packets as usize * HEADER_LEN;
+        let mut packed = PackedFrameBuffer {
+            datagrams: runtime.take_packed_storage(cap),
+            ranges: std::mem::take(&mut ranges),
+        };
+        packed.clear();
+        let now_us = start.elapsed().as_micros() as u64;
+        for g in &profile.slice_geoms {
+            let slice = &frame.bytes[g.byte_offset..g.byte_offset + g.byte_len];
+            packetize_slice_into(
+                SliceMetadata {
+                    frame_id: fid,
+                    session_id: sid,
+                    config_epoch: 1,
+                    slice_id: g.slice_id as u8,
+                    now_us,
+                },
+                slice,
+                PacketizerConfig::default(),
+                &mut packed,
+            )
+            .map_err(|e| io::Error::other(format!("packetize: {e:?}")))?;
+        }
+        runtime.recycle(frame.bytes);
+        let stored = Arc::new(StoredFrame::from_packed_buffer(
+            fid,
+            packed.datagrams,
+            &packed.ranges,
+        ));
+        ranges = packed.ranges;
+        let frame_id = fid;
 
         if let Some(evicted) = ring.insert_arc(stored.clone()) {
             runtime.recycle_stored_frame(evicted);
         }
-        if sent_masks.len() == 3 {
+        if sent_masks.len() == stream_core::MAX_RETAINED_FRAMES {
             sent_masks.pop_front();
         }
         sent_masks.push_back((frame_id, [0; 32], Instant::now()));
 
         let mut bytes = 0u64;
         let mut packets = 0u64;
-        for (i, packet) in stored.packets.iter().enumerate() {
+        for chunk in stored.packets.chunks(tx_batch) {
             if runtime.quit.load(Ordering::Relaxed) || !runtime.enabled.load(Ordering::Relaxed) {
                 break;
             }
-            let decision = pacer.schedule(Instant::now(), packet.bytes.len());
-            while Instant::now() < decision.send_at {
-                std::hint::spin_loop();
+            let chunk_bytes: usize = chunk.iter().map(|p| p.bytes.len()).sum();
+            let decision = pacer.schedule(Instant::now(), chunk_bytes);
+            pace_wait(decision.send_at);
+            let mut headers = [[0u8; HEADER_LEN]; MAX_TX_BATCH];
+            for (j, packet) in chunk.iter().enumerate() {
+                let raw = packet.bytes.as_ref();
+                headers[j].copy_from_slice(&raw[..HEADER_LEN]);
             }
-            if send(&sockets.video, packet.bytes.as_ref())? == 0 {
+            let mut slices = [PacketSlice {
+                header: &headers[0],
+                payload: &[],
+            }; MAX_TX_BATCH];
+            for (j, packet) in chunk.iter().enumerate() {
+                let raw = packet.bytes.as_ref();
+                slices[j] = PacketSlice {
+                    header: &headers[j],
+                    payload: &raw[HEADER_LEN..],
+                };
+            }
+            let sent = video.send_batch(&slices[..chunk.len()])?;
+            if sent == 0 {
                 last_peer = Instant::now() - TIMEOUT;
                 break;
             }
-            bytes += packet.bytes.len() as u64;
-            packets += 1;
-            if i % 16 == 0 {
-                sender_control(
-                    &runtime,
-                    &sockets,
-                    &mut buffer,
-                    sid,
-                    &profile,
-                    &ring,
-                    &mut sent_masks,
-                    &mut last_peer,
-                    &mut pacer,
-                )?;
+            for p in &chunk[..sent] {
+                bytes += p.bytes.len() as u64;
             }
+            packets += sent as u64;
+            if sent < chunk.len() {
+                last_peer = Instant::now() - TIMEOUT;
+                break;
+            }
+            sender_control(
+                &runtime,
+                &control,
+                &mut video,
+                &mut buffer,
+                sid,
+                &profile,
+                &ring,
+                &zc_ring,
+                &mut sent_masks,
+                &mut last_peer,
+                &mut pacer,
+            )?;
         }
         if packets == profile.total_packets {
             runtime.frames.fetch_add(1, Ordering::Relaxed);
@@ -974,26 +1453,27 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
                 frame_at.elapsed().as_secs_f64() * 1000.0,
             );
         }
+        last_tx_at = Instant::now();
         runtime.bytes.fetch_add(bytes, Ordering::Relaxed);
         runtime.packets.fetch_add(packets, Ordering::Relaxed);
     }
     if sid != 0 {
-        let _ = sockets
-            .control
-            .send(&encode_empty(MessageType::Goodbye, sid));
+        let _ = control.send(&encode_empty(MessageType::Goodbye, sid));
     }
     runtime.clear();
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sender_control(
+fn sender_control<T: VideoTransport>(
     rt: &Runtime,
-    s: &Sockets,
+    control: &UdpSocket,
+    video: &mut T,
     b: &mut [u8],
     sid: u32,
     profile: &StreamProfile,
     ring: &SendRing,
+    zc_ring: &ZeroCopyRing,
     masks: &mut VecDeque<(u32, [u64; 32], Instant)>,
     last: &mut Instant,
     pacer: &mut Pacer,
@@ -1001,7 +1481,7 @@ fn sender_control(
     let expected_hello = profile.to_hello();
     let max_nack_age = Duration::from_millis(profile.slice_deadline_ms.saturating_mul(2));
     for _ in 0..64 {
-        let n = match s.control.recv(b) {
+        let n = match control.recv(b) {
             Ok(n) => n,
             Err(e) if transient(&e) => break,
             Err(e) => return Err(e),
@@ -1046,20 +1526,114 @@ fn sender_control(
                 }
                 nack.missing_mask &= !mask[usize::from(nack.slice_id)];
                 mask[usize::from(nack.slice_id)] |= nack.missing_mask;
-                let packets = ring.retransmit(nack);
+                let req_count = u64::from(nack.missing_mask.count_ones());
                 let mut bytes = 0u64;
-                for packet in &packets {
-                    let decision = pacer.schedule(Instant::now(), packet.len());
-                    while Instant::now() < decision.send_at {
-                        std::hint::spin_loop();
+                let mut resent = 0u64;
+                if let Some((tx_ts, frame_mask, backing)) = zc_ring.find(nack.frame_id) {
+                    let g = &profile.slice_geoms[usize::from(nack.slice_id)];
+                    let pkt_count = g.byte_len.div_ceil(MAX_PAYLOAD) as u8;
+                    let payload_buf = backing.as_ref().as_ref();
+                    let retx_flags = if frame_mask != profile.full_slice_mask() {
+                        FLAG_RETRANSMISSION | FLAG_PARTIAL_FRAME
+                    } else {
+                        FLAG_RETRANSMISSION
+                    };
+                    let mut headers = [[0u8; HEADER_LEN]; MAX_TX_BATCH];
+                    let mut spans = [(0usize, 0usize); MAX_TX_BATCH];
+                    let mut cnt = 0usize;
+                    let mut total_b = 0usize;
+                    for pkt_idx in 0..pkt_count.min(nack.slice_pkt_count) {
+                        if (nack.missing_mask & (1u64 << pkt_idx)) == 0 {
+                            continue;
+                        }
+                        let rel = usize::from(pkt_idx) * MAX_PAYLOAD;
+                        let plen = (g.byte_len - rel).min(MAX_PAYLOAD);
+                        headers[cnt] = encode_video_header(
+                            sid,
+                            nack.frame_id,
+                            nack.slice_id,
+                            pkt_idx,
+                            pkt_count,
+                            plen,
+                            tx_ts,
+                            retx_flags,
+                        );
+                        spans[cnt] = (g.byte_offset + rel, plen);
+                        total_b += HEADER_LEN + plen;
+                        cnt += 1;
+                        if cnt == MAX_TX_BATCH {
+                            let decision = pacer.schedule(Instant::now(), total_b);
+                            pace_wait(decision.send_at);
+                            let mut slices = [PacketSlice {
+                                header: &headers[0],
+                                payload: &[],
+                            }; MAX_TX_BATCH];
+                            for j in 0..cnt {
+                                let (off, len) = spans[j];
+                                slices[j] = PacketSlice {
+                                    header: &headers[j],
+                                    payload: &payload_buf[off..off + len],
+                                };
+                            }
+                            let sent = video.send_batch(&slices[..cnt])?;
+                            resent += sent as u64;
+                            for &(_, len) in &spans[..sent] {
+                                bytes += (HEADER_LEN + len) as u64;
+                            }
+                            cnt = 0;
+                            total_b = 0;
+                        }
                     }
-                    bytes += send(&s.video, packet)? as u64;
+                    if cnt > 0 {
+                        let decision = pacer.schedule(Instant::now(), total_b);
+                        pace_wait(decision.send_at);
+                        let mut slices = [PacketSlice {
+                            header: &headers[0],
+                            payload: &[],
+                        }; MAX_TX_BATCH];
+                        for j in 0..cnt {
+                            let (off, len) = spans[j];
+                            slices[j] = PacketSlice {
+                                header: &headers[j],
+                                payload: &payload_buf[off..off + len],
+                            };
+                        }
+                        let sent = video.send_batch(&slices[..cnt])?;
+                        resent += sent as u64;
+                        for &(_, len) in &spans[..sent] {
+                            bytes += (HEADER_LEN + len) as u64;
+                        }
+                    }
+                } else {
+                    let packets = ring.retransmit(nack);
+                    for chunk in packets.chunks(MAX_TX_BATCH) {
+                        let chunk_bytes: usize = chunk.iter().map(|pk| pk.len()).sum();
+                        let decision = pacer.schedule(Instant::now(), chunk_bytes);
+                        pace_wait(decision.send_at);
+                        let mut headers = [[0u8; HEADER_LEN]; MAX_TX_BATCH];
+                        for (j, pk) in chunk.iter().enumerate() {
+                            headers[j].copy_from_slice(&pk[..HEADER_LEN]);
+                        }
+                        let mut slices = [PacketSlice {
+                            header: &headers[0],
+                            payload: &[],
+                        }; MAX_TX_BATCH];
+                        for (j, pk) in chunk.iter().enumerate() {
+                            slices[j] = PacketSlice {
+                                header: &headers[j],
+                                payload: &pk[HEADER_LEN..],
+                            };
+                        }
+                        let sent = video.send_batch(&slices[..chunk.len()])?;
+                        resent += sent as u64;
+                        for pk in &chunk[..sent] {
+                            bytes += pk.len() as u64;
+                        }
+                    }
                 }
                 rt.nacks.fetch_add(1, Ordering::Relaxed);
-                rt.retransmitted
-                    .fetch_add(packets.len() as u64, Ordering::Relaxed);
-                rt.requested
-                    .fetch_add(u64::from(nack.missing_mask.count_ones()), Ordering::Relaxed);
+                rt.retransmitted.fetch_add(resent, Ordering::Relaxed);
+                rt.requested.fetch_add(req_count, Ordering::Relaxed);
                 rt.bytes.fetch_add(bytes, Ordering::Relaxed);
             }
             _ => {}
@@ -1195,19 +1769,28 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
             }
             if n > 0 && n <= MAX_UDP {
                 if let Ok(packet) = PacketRef::decode(&buffer[..n]) {
-                    if valid_video_packet_for(packet, sid, &active_profile) {
+                    let is_meta = packet.header.msg_type == MessageType::FrameMeta
+                        && packet.header.session_id == sid
+                        && packet.header.config_epoch == 1
+                        && packet.payload.len() == FRAME_META_LEN;
+                    if is_meta || valid_video_packet_for(packet, sid, &active_profile) {
                         random ^= random << 13;
                         random ^= random >> 7;
                         random ^= random << 17;
                         rt.bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        rt.packets.fetch_add(1, Ordering::Relaxed);
-                        let drop_packet = random % 1000 < drop_permille;
+                        if !is_meta {
+                            rt.packets.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let drop_packet = !is_meta && (random % 1000 < drop_permille);
                         if drop_packet {
                             rt.injected.fetch_add(1, Ordering::Relaxed);
-                        } else if let ReceiveEvent::FrameComplete { frame_id, payload } =
-                            r.on_packet(packet, arrival)
+                        } else if let ReceiveEvent::FrameComplete {
+                            frame_id,
+                            slice_mask,
+                            payload,
+                        } = r.on_packet(packet, arrival)
                         {
-                            if payload.len() == active_profile.frame_bytes
+                            if payload.len() == active_profile.bytes_for_slice_mask(slice_mask)
                                 && last_complete
                                     .is_none_or(|old| stream_core::is_newer(frame_id, old))
                             {
@@ -1218,6 +1801,7 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
                                     at: Instant::now(),
                                     id: frame_id,
                                     session: sid,
+                                    slice_mask,
                                 });
                             } else {
                                 r.recycle_frame_buffer(payload);
@@ -1528,6 +2112,7 @@ mod tests {
                 at: Instant::now(),
                 id,
                 session: 1,
+                slice_mask: u32::MAX,
             });
         }
         assert_eq!(rt.replaced.load(Ordering::Relaxed), 3);
@@ -1537,6 +2122,7 @@ mod tests {
             at: Instant::now(),
             id: 5,
             session: 1,
+            slice_mask: u32::MAX,
         });
         rt.clear();
         assert!(rt.take().is_none());
@@ -1555,6 +2141,7 @@ mod tests {
                 at: Instant::now(),
                 id: 77,
                 session: 1,
+                slice_mask: u32::MAX,
             });
         });
         let frame = rt.take_wait(Duration::from_secs(2)).expect("frame woken");
@@ -1610,5 +2197,50 @@ mod tests {
         assert_eq!(lines[1]["profile"], "4k144-12bpp");
         assert_eq!(lines[1]["log_path"], logger.path.to_string_lossy().as_ref());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_copy_tx_mailbox_replaces_and_releases_backing() {
+        let prof = StreamProfile::p4_1080p60_12bpp();
+        let rt = Runtime::new_with_profile(true, prof.clone());
+        let b1 = Arc::new(vec![0x11u8; prof.frame_bytes]);
+        let b2 = Arc::new(vec![0x22u8; prof.frame_bytes]);
+        let weak1 = Arc::downgrade(&b1);
+        rt.publish_zero_copy_frame(&prof, 7, Instant::now(), b1, 0b0011)
+            .unwrap();
+        rt.publish_zero_copy_frame(&prof, 7, Instant::now(), b2, 0b0100)
+            .unwrap();
+        assert_eq!(rt.replaced.load(Ordering::Relaxed), 1);
+        assert_eq!(rt.take_pending_dirty_mask() & 0b0011, 0b0011);
+        assert!(
+            weak1.upgrade().is_none(),
+            "replaced backing must drop immediately"
+        );
+        let zc = rt.take_zc_wait(Duration::from_millis(50)).unwrap();
+        assert_eq!(zc.session, 7);
+        assert_eq!(zc.slice_mask, 0b0100);
+        assert_eq!(zc.backing.as_ref().as_ref()[0], 0x22);
+
+        let mouse = MouseInputPayload {
+            seq: 9,
+            kind: stream_protocol::MouseEventKind::Move,
+            button: stream_protocol::MouseButton::None,
+            buttons_mask: 0,
+            x_norm: 1000,
+            y_norm: 2000,
+            wheel_x: 0,
+            wheel_y: 0,
+        };
+        let encoded_mouse = encode_mouse_input(7, mouse);
+        assert_eq!(decode_mouse_input(&encoded_mouse, 7), Some(mouse));
+        assert_eq!(decode_mouse_input(&encoded_mouse, 8), None);
+
+        let hdr = encode_video_header(7, 42, 0, 0, 13, MAX_PAYLOAD, 1234, FLAG_RETRANSMISSION);
+        let mut pkt = Vec::with_capacity(HEADER_LEN + MAX_PAYLOAD);
+        pkt.extend_from_slice(&hdr);
+        pkt.extend_from_slice(&zc.backing.as_ref().as_ref()[..MAX_PAYLOAD]);
+        let decoded = PacketRef::decode(&pkt).unwrap();
+        assert_eq!(decoded.header.flags, FLAG_RETRANSMISSION);
+        assert!(valid_video_packet_for(decoded, 7, &prof));
     }
 }

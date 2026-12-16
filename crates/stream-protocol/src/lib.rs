@@ -9,7 +9,12 @@ pub const DEFAULT_MAX_UDP_PAYLOAD: u16 = 15_972;
 pub const MAX_SLICE_PACKETS: u8 = 64;
 pub const HELLO_LEN: usize = 22;
 pub const NACK_LEN: usize = 16;
+pub const FRAME_META_LEN: usize = 8;
+pub const MOUSE_INPUT_LEN: usize = 16;
 pub const FLAG_RETRANSMISSION: u16 = 1 << 0;
+pub const FLAG_PARTIAL_FRAME: u16 = 1 << 1;
+pub const HELLO_FLAG_NACK: u8 = 1 << 0;
+pub const HELLO_FLAG_PARTIAL_SLICES: u8 = 1 << 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -21,6 +26,8 @@ pub enum MessageType {
     Nack = 5,
     Heartbeat = 6,
     Goodbye = 7,
+    FrameMeta = 8,
+    MouseInput = 9,
 }
 
 impl TryFrom<u8> for MessageType {
@@ -35,6 +42,8 @@ impl TryFrom<u8> for MessageType {
             5 => Ok(Self::Nack),
             6 => Ok(Self::Heartbeat),
             7 => Ok(Self::Goodbye),
+            8 => Ok(Self::FrameMeta),
+            9 => Ok(Self::MouseInput),
             _ => Err(DecodeError::UnknownMessageType(value)),
         }
     }
@@ -317,6 +326,147 @@ impl NackPayload {
     }
 }
 
+/// Metadata announcing the active dirty-slice bitmask for a partial-update frame.
+/// Bit `s` (`0..31`) set in `slice_mask` indicates slice `s` is present in `frame_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameMetaPayload {
+    pub frame_id: u32,
+    pub slice_mask: u32,
+}
+
+impl FrameMetaPayload {
+    pub fn encode(self, out: &mut [u8]) -> Result<(), EncodeError> {
+        if out.len() < FRAME_META_LEN {
+            return Err(EncodeError::BufferTooSmall);
+        }
+        out[0..4].copy_from_slice(&self.frame_id.to_be_bytes());
+        out[4..8].copy_from_slice(&self.slice_mask.to_be_bytes());
+        Ok(())
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, DecodeError> {
+        if input.len() != FRAME_META_LEN {
+            return Err(DecodeError::InvalidPayloadLength {
+                expected: FRAME_META_LEN,
+                actual: input.len(),
+            });
+        }
+        Ok(Self {
+            frame_id: u32::from_be_bytes(input[0..4].try_into().unwrap()),
+            slice_mask: u32::from_be_bytes(input[4..8].try_into().unwrap()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MouseEventKind {
+    Move = 1,
+    ButtonDown = 2,
+    ButtonUp = 3,
+    Wheel = 4,
+}
+
+impl TryFrom<u8> for MouseEventKind {
+    type Error = DecodeError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Move),
+            2 => Ok(Self::ButtonDown),
+            3 => Ok(Self::ButtonUp),
+            4 => Ok(Self::Wheel),
+            _ => Err(DecodeError::UnknownMessageType(value)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MouseButton {
+    None = 0,
+    Left = 1,
+    Right = 2,
+    Middle = 3,
+    Back = 4,
+    Forward = 5,
+}
+
+impl TryFrom<u8> for MouseButton {
+    type Error = DecodeError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Left),
+            2 => Ok(Self::Right),
+            3 => Ok(Self::Middle),
+            4 => Ok(Self::Back),
+            5 => Ok(Self::Forward),
+            _ => Err(DecodeError::UnknownMessageType(value)),
+        }
+    }
+}
+
+pub const MOUSE_MASK_LEFT: u8 = 1 << 0;
+pub const MOUSE_MASK_RIGHT: u8 = 1 << 1;
+pub const MOUSE_MASK_MIDDLE: u8 = 1 << 2;
+pub const MOUSE_MASK_BACK: u8 = 1 << 3;
+pub const MOUSE_MASK_FORWARD: u8 = 1 << 4;
+
+/// Fixed 16-byte big-endian reverse mouse control message (Windows -> macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseInputPayload {
+    pub seq: u32,
+    pub kind: MouseEventKind,
+    pub button: MouseButton,
+    pub buttons_mask: u8,
+    pub x_norm: u16,
+    pub y_norm: u16,
+    pub wheel_x: i16,
+    pub wheel_y: i16,
+}
+
+impl MouseInputPayload {
+    pub fn encode(self, out: &mut [u8]) -> Result<(), EncodeError> {
+        if out.len() < MOUSE_INPUT_LEN {
+            return Err(EncodeError::BufferTooSmall);
+        }
+        out[0..4].copy_from_slice(&self.seq.to_be_bytes());
+        out[4] = self.kind as u8;
+        out[5] = self.button as u8;
+        out[6] = self.buttons_mask;
+        out[7] = 0;
+        out[8..10].copy_from_slice(&self.x_norm.to_be_bytes());
+        out[10..12].copy_from_slice(&self.y_norm.to_be_bytes());
+        out[12..14].copy_from_slice(&self.wheel_x.to_be_bytes());
+        out[14..16].copy_from_slice(&self.wheel_y.to_be_bytes());
+        Ok(())
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, DecodeError> {
+        if input.len() != MOUSE_INPUT_LEN {
+            return Err(DecodeError::InvalidPayloadLength {
+                expected: MOUSE_INPUT_LEN,
+                actual: input.len(),
+            });
+        }
+        if input[7] != 0 {
+            return Err(DecodeError::ReservedNonZero);
+        }
+        Ok(Self {
+            seq: u32::from_be_bytes(input[0..4].try_into().unwrap()),
+            kind: MouseEventKind::try_from(input[4])?,
+            button: MouseButton::try_from(input[5])?,
+            buttons_mask: input[6],
+            x_norm: u16::from_be_bytes([input[8], input[9]]),
+            y_norm: u16::from_be_bytes([input[10], input[11]]),
+            wheel_x: i16::from_be_bytes([input[12], input[13]]),
+            wheel_y: i16::from_be_bytes([input[14], input[15]]),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeError {
     BufferTooSmall,
@@ -437,6 +587,36 @@ mod tests {
         assert_eq!(
             NackPayload::decode(&bytes, 2),
             Err(DecodeError::InvalidNackMask)
+        );
+    }
+
+    #[test]
+    fn frame_meta_and_mouse_input_round_trip() {
+        let meta = FrameMetaPayload {
+            frame_id: 777,
+            slice_mask: 0x0000_000C,
+        };
+        let mut mb = [0u8; FRAME_META_LEN];
+        meta.encode(&mut mb).unwrap();
+        assert_eq!(FrameMetaPayload::decode(&mb).unwrap(), meta);
+
+        let mouse = MouseInputPayload {
+            seq: 12345,
+            kind: MouseEventKind::Wheel,
+            button: MouseButton::Left,
+            buttons_mask: MOUSE_MASK_LEFT | MOUSE_MASK_RIGHT,
+            x_norm: 32768,
+            y_norm: 65535,
+            wheel_x: -120,
+            wheel_y: 240,
+        };
+        let mut ib = [0u8; MOUSE_INPUT_LEN];
+        mouse.encode(&mut ib).unwrap();
+        assert_eq!(MouseInputPayload::decode(&ib).unwrap(), mouse);
+        ib[7] = 1;
+        assert_eq!(
+            MouseInputPayload::decode(&ib),
+            Err(DecodeError::ReservedNonZero)
         );
     }
 }
