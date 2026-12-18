@@ -16,7 +16,7 @@ cargo run --locked -p poc-control
 
 工作目录使用 `~/Projects/uuElite`，应用放在项目根目录以便系统设置授权。
 
-双击 `uuElite Capture Probe.app` 现在会打开持久的 GPUI 窗口，并显示屏幕录制授权状态。带 `BGRA 3 10` 等参数启动时才执行无窗口限时采集。此前无参数也是无窗口 10 秒探针，正常退出容易被误认为无法打开。
+双击 `uuElite Capture Probe.app` 进入「设备」。开始发送时检查屏幕录制权限。实时串流使用 CGDisplayStream，带 `BGRA 3 10` 等参数启动时执行 ScreenCaptureKit 限时探针。
 
 ```bash
 cargo build --locked -p macos-capture-probe -p poc-control
@@ -33,7 +33,7 @@ bash tools/platform/Run-MacCaptureProbes.sh
 
 ## GPUI
 
-两端相同代码；`UUELITE_PEER` 配置对端 IP，端口 47000/47001 沿用 P0 默认值。独立 `poc-control` 仍为本地诊断；平台程序的 `--stream` 模式接入真实 P2 启停与网络指标。`UUELITE_SMOKE_SECONDS=15` 自动退出并输出启动/首轮渲染/完成日志。
+两端相同代码；`UUELITE_PEER` 配置对端 IP，端口 47000/47001 沿用 P0 默认值。独立 `poc-control` 仍为本地诊断；平台程序默认接入真实 P2 启停与网络指标。`UUELITE_SMOKE_SECONDS=15` 自动退出并输出启动/首轮渲染/完成日志。
 
 macOS 使用 `gpui_platform/runtime_shaders`，不要求离线 `metal` 编译器；采集 bindings 的 Swift compatibility 库由平台 build.rs 经 xcrun 定位，支持完整 Xcode 与 CLT 安装。
 
@@ -58,9 +58,9 @@ bash tools/platform/Run-MacStream.sh 650 1400
 bash tools/platform/Run-MacStream.sh 80 1400 1
 ```
 
-`1400` 是包内发送 pacing 的 **MB/s（十进制字节，对应 11.2 Gbps 瞬时预算，远低于 P0 验证的 14.76–17.7 Gbps 零丢包上限）**，并非 Mbps。平均流量由真实采集帧率决定。脚本创建独立时间戳结果目录，写入每秒指标、每两秒内存与 CPU。先开接收端再开发送端；已有 Mac 应用应先关闭。脚本不自动覆盖结果。`UUELITE_PEER` / `UUELITE_BIND` 可覆盖对端/本地 IPv4，固定视频口 47000、控制口 47001。Windows 防火墙须允许当前 release 程序的这两个 UDP 端口；本次规则已由用户配置。
+`1400` 是包内发送 pacing 的 **MB/s（十进制字节，对应 11.2 Gbps 瞬时预算，远低于 P0 验证的 14.76–17.7 Gbps 零丢包上限）**，并非 Mbps。平均流量由真实采集帧率决定。脚本创建独立时间戳结果目录，写入每秒指标、每两秒内存与 CPU。先开接收端再开发送端；已有 Mac 应用应先关闭。脚本不自动覆盖结果。`UUELITE_PEER` / `UUELITE_BIND` 可覆盖对端/本地 IPv4，固定视频口 47000、控制口 47001。Windows 防火墙需允许视频和控制端口入站，使用音频时还需允许 UDP 47003。Windows 未收到音频时可在「设备 → 系统音频」点击「允许接收音频」。系统授权后只为当前程序、本机和对端 IP、双端 UDP 47003 创建入站规则，接收线程会继续等待首包，无需重启视频。
 
-直接以 `--stream` 启动显示真实 Start / Stop / Reconnect 控制；`UUELITE_AUTOSTART=1` 自动开始，`UUELITE_SECONDS=0` 不自动结束。关闭任一 Windows 窗口会取消并等待网络、GPU、统计线程退出。Mac `UUELITE_ANIMATE=1` 为采集提供动态刺激。测试变量 `UUELITE_TEST_FAULTS=1`、`UUELITE_TEST_RESIZE=1` 仅用于验证，正常运行应关闭。
+默认打开串流控制面，旧脚本可继续使用 `--stream`。`UUELITE_AUTOSTART=1` 自动开始，`UUELITE_SECONDS=0` 不自动结束。关闭 Windows 视频窗会停止接收并保留控制面，关闭控制面会退出整个应用。Mac `UUELITE_ANIMATE=1` 为采集提供动态刺激。测试变量 `UUELITE_TEST_FAULTS=1`、`UUELITE_TEST_RESIZE=1` 仅用于验证，正常运行应关闭。
 
 丢包注入包含重传包；`requested` 是 NACK 请求缺口数，`recovered` 仅表示接收端确认恢复数，`retransmitted` 是发端尝试补发数。界面 NACK gap estimate 是 requested / received 的诊断估计，不能当作精确物理链路原始丢包率。延迟分位数统计最近 4096 个样本；不代表跨机单向或屏幕光子延迟。
 
@@ -79,25 +79,30 @@ cargo build --locked --release -p windows-present-probe
 
 ## P4 4K144 12 bpp 实时串流与日常日志累计
 
-发送端默认档位已切换为 `4k144-12bpp`（默认 pacing `2050 MB/s`），支持通过 `UUELITE_PROFILE` 切换全部 6 档：`1080p60-raw`、`1080p60-12bpp`、`1440p120-12bpp`、`4k60-12bpp`、`4k120-12bpp`、`4k144-12bpp`。接收端在握手阶段根据 `Hello` 自动协商档位并重建原生 D3D12/DXGI 管线（`RawPassthrough` 使用 `BGRA8`，`Block12bppV1` 使用 `R10G10B10A2_UNORM` + HLSL Compute 解码）。
+在「设置 → 视频」选分辨率和目标帧率后点击「应用」。Mac 启动时读取主屏桌面和原生像素尺寸，Windows 连接后可请求同一组档位。切换时重新握手，图像、音频和输入会短暂中断。目标帧率可选 60、90、120 或 144 fps，实际值受显示刷新率、内容变化和链路带宽影响。详见[协议与限制](../../docs/records/2026-12-18-stream-resolution.md)。
 
-日常手动启动 PoC（自动写持久化 JSONL 日志，并在控制面底部显示当前日志路径）：
+默认选择长边不超过 3840 的最高可用档位，目标 144 fps。原有 `UUELITE_PROFILE` 环境变量仍支持以下 6 个启动档位。`1080p60-raw`、`1080p60-12bpp`、`1440p120-12bpp`、`4k60-12bpp`、`4k120-12bpp`、`4k144-12bpp`。接收端在握手阶段根据 `Hello` 自动协商档位并重建原生 D3D12/DXGI 管线（`RawPassthrough` 使用 `BGRA8`，`Block12bppV1` 使用 `R10G10B10A2_UNORM` + HLSL Compute 解码）。
+
+日常手动启动 PoC（自动写持久化 JSONL 日志，在「本机」查看日志路径）：
 
 ```powershell
 # Windows 接收端（日志默认写入 %LOCALAPPDATA%\uuElite\logs\uuelite-windows-*.jsonl）
-.\target\release\windows-present-probe.exe --stream
+.\target\release\windows-present-probe.exe
 ```
 
 ```bash
 # macOS 发送端（日志默认写入 ~/Library/Logs/uuElite/uuelite-macos-*.jsonl）
-open -n 'uuElite Capture Probe.app' --args --stream
+open -n 'uuElite Capture Probe.app'
 # 如需切换档位或指定日志目录：
-open -n 'uuElite Capture Probe.app' --env UUELITE_PROFILE=4k120-12bpp --env UUELITE_LOG_DIR="$HOME/uuElite-logs" --args --stream
+open -n 'uuElite Capture Probe.app' --env UUELITE_PROFILE=4k120-12bpp --env UUELITE_LOG_DIR="$HOME/uuElite-logs"
 ```
 
 - 环境变量 `UUELITE_LOG_DIR` 可覆盖日志目录；设为 `off` / `0` 时关闭文件落盘（自动化脚本 `Run-WindowsStream.ps1` / `Run-MacStream.sh` 默认传 `off`，避免与 `results/` 重复归档）。
 - 环境变量 `UUELITE_FULL_FRAME=1` 可临时关闭 macOS `dirtyRects` 局部 Slice 增量更新，强制每帧全帧编码/发包用于 A/B 对比；`UUELITE_TX_BATCH` 可调整 `sendmsg_x` 每批包数（默认 `25`，范围 `1..=32`）。
-- 反向鼠标控制使用独立 UDP 端口 `47002`（归一化绝对坐标、左/右/中/侧键、拖拽、纵横滚轮，Windows 视频窗内自动隐藏本地光标并支持 `F11` 无边框全屏）；macOS 端需在「系统设置 → 隐私与安全性 → 辅助功能」中授予 `uuElite Capture Probe.app` 权限。
+- 反向键鼠共用 TCP 47002。Windows 从绑定网卡主动连接 Mac，Mac 需允许该端口入站，并在「系统设置 → 隐私与安全性 → 辅助功能」中授权 `uuElite Capture Probe.app`。旧 UDP 鼠标客户端不兼容。仅在可信直连网桥上使用。
+- 双击两端程序打开「设备」，先在 Windows 点击「开始接收」，再在 Mac 点击「开始发送」。完成握手后 Windows 自动打开视频窗。键鼠状态变为「已连接」后点击 Windows 视频窗操作。F11 切换全屏，Alt+F4 关闭本地窗口。默认 Ctrl 对应 Command、Win 对应 Control、Alt 对应 Option，可在 Windows「设置」中关闭 Ctrl 与 Command 互换。「本机」显示统计和会话日志路径。
+- 性能统计按秒更新，显示在两端底栏、Windows 视频窗标题栏和 F11 全屏悬浮栏。「设置 → 串流」可隐藏统计，也可单独关闭音频。
+- Mac 首次发送系统声音需要系统音频录制权限。默认 48 kHz，可切换至 96 kHz。Windows 跟随发送端，使用默认播放设备。每包为 5 ms 的双声道 PCM16，音频开关和设备重试独立于视频。详见[音频协议](../../docs/protocol/audio-v1.md)。
 - 汇总多份日常会话日志（只读 stdout 输出，不修改原日志）：
 
 ```powershell

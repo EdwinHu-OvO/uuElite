@@ -8,7 +8,7 @@
 
 系统目标是在 Mac 上采集桌面画面，经低延迟视频通道送到 Windows 显示，并将 Windows 键鼠事件送回 Mac。设计目标档为 3840×2160、144 Hz、10-bit RGB 4:4:4，近无损质量；运行环境可能不支持该档位，因此会话必须协商可用分辨率、刷新率、颜色格式、编解码档位和链路预算。
 
-当前范围包括显示采集、GPU 编码/解码、视频传输、错误处理、呈现、反向输入控制和诊断。音频、文件传输、跨互联网中继、多接收端和通用屏幕录制不在本版范围。
+当前范围包括显示采集、GPU 编码/解码、视频和系统音频传输、错误处理、呈现、反向输入控制和诊断。文件传输、跨互联网中继、多接收端和通用屏幕录制不在本版范围。
 
 关键设计原则：
 
@@ -32,8 +32,8 @@
 | 客户端 UI | `platform/macos`、`platform/windows` | 两端都使用 Rust + GPUI 管理连接、状态、配置和诊断界面；具体技术选型见 [技术栈](technology-stack.md)。 |
 | 协议模型 | `crates/stream-protocol` | 版本协商、消息字段、边界验证、控制消息认证语义；不得依赖平台 SDK。 |
 | 会话核心 | `crates/stream-core` | 状态机、帧/切片序列、过期策略、FEC 管理、节奏策略、能力协商、统计和错误分类。 |
-| macOS 平台适配 | `platform/macos` | ScreenCaptureKit、显示源、IOSurface、Metal、BSD UDP socket 集成、事件注入和权限提示；Rust bindings 优先，必要时使用最小 Objective-C/Objective-C++ shim。 |
-| Windows 平台适配 | `platform/windows` | UDP socket 集成、D3D12/HLSL、DXGI、Raw Input、设备和呈现状态管理；Rust bindings 优先，必要时使用最小 C++ shim。 |
+| macOS 平台适配 | `platform/macos` | CGDisplayStream、Core Audio、显示源、IOSurface、Metal、BSD UDP socket 集成、事件注入和权限提示；Rust bindings 优先，必要时使用最小 Objective-C/Objective-C++ shim。 |
+| Windows 平台适配 | `platform/windows` | UDP socket 集成、D3D12/HLSL、DXGI、WASAPI、Win32 键鼠消息、设备和呈现状态管理；Rust bindings 优先，必要时使用最小 C++ shim。 |
 | Native shim 边界 | 需要时添加 | 仅用于 Rust bindings 无法安全或完整暴露的平台接口；明确 C ABI 版本、错误返回和缓冲区租约，禁止 panic 穿越 ABI。客户端与共享后端本身优先直接链接 Rust crate。 |
 | 工具与测量 | `tools/network`、`results/` | 可复现的网络测试脚本、命令记录和原始结果。 |
 
@@ -43,7 +43,7 @@
 
 当前交互协议留有空白草稿：[交互协议](../protocol/interaction.md)。本文只约束架构安全边界，不预设具体事件枚举或 wire fields。
 
-原生 API 的具体选型仍需设备验证。ScreenCaptureKit 可配置输出尺寸、像素格式和帧队列；Apple 文档示例的队列深度默认值为 3，并建议不超过 8，实际深度要以延迟和丢帧测量决定。10-bit HDR 捕获还需明确像素格式、色彩空间、矩阵和传递函数，不能只依赖像素位宽。`CGVirtualDisplay`、指定的 packed RGB 格式及 `sendmsg_x` 必须在最低支持系统版本和目标设备上做 API/权限/性能探测；首个捕获切片应能从现有显示器采集，以免虚拟显示 API 阻断全链路验证。
+实时路径采用 CGDisplayStream，旧 ScreenCaptureKit 探针仅用于对照。系统兼容性、色彩空间、传递函数、实际队列深度与采集帧率需在目标机器验证，见[变更记录](../records/2026-12-18-displaystream-audio.md)。
 
 ## 4. 运行时数据流
 
@@ -51,7 +51,8 @@
 flowchart LR
   subgraph Mac[macOS 发送端]
     Source[显示源 / 可选虚拟显示]
-    Capture[ScreenCaptureKit + IOSurface]
+    Capture[CGDisplayStream + IOSurface]
+    Tap[Core Audio 系统声音]
     MEncode[Metal 预处理与编码]
     MSlots[有界共享帧槽]
     CoreTx[Rust 会话 / 分片 / FEC / pacing]
@@ -62,19 +63,24 @@ flowchart LR
     Inject <-- CoreRx
   end
   subgraph Link[Thunderbolt / USB4 IP 网桥]
-    UDP[视频 UDP + 反向控制 UDP]
+    UDP[视频 UDP 47000]
+    Audio[系统音频 UDP 47003]
+    Keyboard[键鼠 TCP 47002]
   end
   subgraph Win[Windows 接收端]
     WinUdp[Winsock 接收适配器]
     CoreRxW[Rust 验包 / 重组 / FEC / 帧截止时间]
     Upload[D3D12 上传与解码]
     Present[DXGI 呈现]
-    Input[Raw Input]
+    Input[Win32 消息]
+    Sound[WASAPI]
     WinUdp --> CoreRxW --> Upload --> Present
     Input --> CoreTxW[Rust 控制序列与会话]
   end
   MacUdp --> UDP --> WinUdp
-  CoreTxW --> UDP --> CoreRx
+  Tap --> Audio --> Sound
+  CoreTxW --> Keyboard --> CoreRx
+  CoreTx <--> Control[会话与 NACK UDP 47001] <--> CoreRxW
 ```
 
 图中的 `Winsock RIO`、Metal shared buffer、GPU 直写和批量发送是候选优化路径。普通 Winsock、普通上传堆和显式复制作为可运行基线保留；测量后逐项替换，确保优化失败时仍有功能正确的路径。
@@ -113,7 +119,7 @@ flowchart LR
 
 ## 7. 传输、分片与容错
 
-视频和控制采用独立 UDP 端口是候选实现。最终包头必须包含或关联协议版本、会话标识、帧/切片/包序号、数据长度和配置版本；当前附件中的 24-byte 包头尚不能单独解决版本协商、重连隔离、认证和配置变更，因此不能直接视为冻结 wire format。
+当前 PoC 使用[视频传输协议 v1](../protocol/video-transport-v1.md)、[音频协议 v1](../protocol/audio-v1.md) 和 [TCP 键鼠协议 v2](../protocol/interaction.md)。音频按会话 ID 过滤，设备和网络异常只影响音频线程。身份认证与加密尚未实现，限可信直连使用。
 
 直接注入自定义 Ethernet II 巨帧（EtherType `0x88B5`）的实验备选已正式放弃作为主路径（详见[传输层最终决策方案](../records/2026-12-14-transport-final-decision.md)）。最终选定的主传输方案为 **Thunderbolt / USB4 网桥上的零特权 IPv4/UDP + MTU 16000（默认 15,972-byte 不分片 UDP 载荷、`IP_DONTFRAG=1`）+ 发端防突发平滑 pacing（`max_catchup_us=20 µs`、Mac `SO_SNDBUF=4 MiB`）+ Windows 64 MiB `SO_RCVBUF` 高优接收 + 限时 1-RTT NACK 兜底**。该方案在 MTU 16000 下实测达到 **18.96 Gbit/s L2（物理上限 18.99 Gbit/s 的 99.85%）**，14.76 / 16.0 / 17.7 Gbit/s 30 秒单向均 0 丢包，满载 1000 Hz 反向控制/NACK RTT P50 0.17–0.18 ms、P99 0.34–0.42 ms（详见[MTU 16000 UDP 实测记录](../records/2026-12-14-udp-mtu16000-baseline.md)）。30 分钟长稳与重启/热插拔 MTU 持久化仍作为 PoC 验收项。
 

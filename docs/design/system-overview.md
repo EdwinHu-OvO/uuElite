@@ -2,16 +2,16 @@
 
 ## 范围
 
-项目围绕单根 Thunderbolt / USB4 直连网桥构建低延迟串流，主场景是 **macOS 发送、Windows 接收**。视频从 Mac 流向 Windows；键鼠事件和会话控制沿反向通道返回 Mac。当前范围不含文件共享。
+项目围绕单根 Thunderbolt / USB4 直连网桥构建低延迟串流，主场景是 **macOS 发送、Windows 接收**。视频和系统音频从 Mac 流向 Windows。键鼠事件和会话控制沿反向通道返回 Mac。当前范围不含文件共享。
 
 ## 模块职责
 
 | 模块 | 初始职责 |
 |---|---|
-| `stream-protocol` | 版本化的视频与控制消息、字段验证和跨平台语义 |
+| `stream-protocol` | 版本化的视频、音频与控制消息、字段验证和跨平台语义 |
 | `stream-core` | 会话生命周期、公共调度策略、统计和错误模型 |
-| `platform/macos` | GPUI 发送客户端界面、ScreenCaptureKit 采集、Metal 编码、Mac 侧发送集成、输入注入 |
-| `platform/windows` | GPUI 接收客户端界面、网络接收集成、D3D12 解码、DXGI 呈现、键鼠采集 |
+| `platform/macos` | GPUI 发送客户端界面、CGDisplayStream 采集、Core Audio 系统音频、Metal 编码、Mac 侧发送集成、输入注入 |
+| `platform/windows` | GPUI 接收客户端界面、网络接收集成、D3D12 解码、DXGI 呈现、WASAPI 播放、键鼠采集 |
 
 两端客户端统一使用 Rust + GPUI；Rust 后端负责共享逻辑，操作系统采集、GPU 资源和视频呈现使用平台原生 API。具体选型见 [技术栈](technology-stack.md)，两端 UI 与媒体表面的集成仍需通过最小原型确定。
 

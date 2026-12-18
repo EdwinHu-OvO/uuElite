@@ -16,7 +16,7 @@ GPUI 当前处于 1.0 前并持续演进，可能存在破坏性 API 变化；�
 | UI | `gpui`、`gpui_platform` | 两端的窗口、交互控件、应用状态呈现和诊断视图。具体 crate 版本/revision 待客户端工程建立时记录。 |
 | 共享协议 | `stream-protocol` | 线协议 schema、版本和解析验证；目前只建 crate，无协议字段冻结。 |
 | 会话/策略 | `stream-core` | 会话状态、调度、切片/FEC 管理、统计和错误模型。 |
-| 交互协议文档 | `docs/protocol/interaction.md` | Windows → macOS 键鼠/控制通道的后续协议规范入口；当前为空白草稿。 |
+| 交互协议文档 | `docs/protocol/interaction.md` | Windows → macOS TCP 键鼠通道 v2。 |
 
 两端 app 优先直接依赖共享 Rust crate。只有平台 API 缺少合适或安全的 Rust binding 时才写 Objective-C/Objective-C++ 或 C++ shim，并将其限制在窄边界内；C ABI 不作为客户端之间的默认集成方式。
 
@@ -25,7 +25,8 @@ GPUI 当前处于 1.0 前并持续演进，可能存在破坏性 API 变化；�
 | 领域 | 候选技术 |
 |---|---|
 | 客户端 UI | Rust + GPUI |
-| 屏幕采集 | ScreenCaptureKit；输入像素格式、色彩空间、授权与刷新率需在目标系统验证 |
+| 屏幕采集 | 实时路径使用 CGDisplayStream，ScreenCaptureKit 保留为诊断探针。兼容性、权限和刷新率仍需在目标系统验证。 |
+| 系统音频 | Core Audio 私有 tap 与聚合设备，独立 UDP 47003 发送。 |
 | 显示/帧表面 | IOSurface、CoreVideo；`CGVirtualDisplay` 为可选显示源能力，验证公开可用性后再决定 |
 | GPU 编码 | Metal compute、Metal Shading Language |
 | 网络 | BSD UDP socket；批量发送 API（例如 `sendmsg_x`）属于需测量的优化项 |
@@ -42,7 +43,8 @@ GPUI 当前处于 1.0 前并持续演进，可能存在破坏性 API 变化；�
 | 网络接收 | Winsock UDP；RIO 注册 I/O 和 completion queue 作为后续优化 |
 | GPU 解码 | D3D12 compute、HLSL |
 | 视频呈现 | DXGI swap chain；tearing/VRR 能力查询与同步呈现回退 |
-| 输入采集 | Raw Input；事件编码交给共享 Rust 协议层 |
+| 音频播放 | [音频协议 v1](../protocol/audio-v1.md) 与 WASAPI 共享模式。 |
+| 输入采集 | 视频窗 Win32 键鼠消息，事件编码交给共享 Rust 协议层 |
 | Native shim | 仅在 Rust Windows bindings 不足时使用最小 C++ shim |
 
 GPUI 的控制窗口和 DXGI 视频 swap chain 需要在 R0 原型里验证窗口/表面集成、关闭和 resize 生命周期。解码后的高刷新率画面优先由专用媒体呈现路径管理，GPUI 控件不持有未同步的 D3D12 资源。

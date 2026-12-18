@@ -20,7 +20,7 @@
 1. 确认目标 Mac、GPU、显示器、Windows GPU/驱动和 Thunderbolt/USB4 网卡型号。
 2. 使用锁定的 GPUI 版本分别构建 macOS 和 Windows 空窗口，验证事件循环、窗口生命周期、字体和打包流程。
 3. 确认 GPUI 控制窗口与独立视频呈现表面的集成方式；分别验证 macOS Metal 和 Windows DXGI，不把 4K144 帧流塞入普通 GPUI 控件路径。
-4. 在目标最低系统版本上探测 ScreenCaptureKit 的实际 10-bit 输出格式、色彩空间/传递函数、捕获刷新率与权限流程。
+4. 在目标最低系统版本上探测 CGDisplayStream 以及 ScreenCaptureKit 对照探针的实际 10-bit 输出格式、色彩空间/传递函数、捕获刷新率与权限流程。
 5. 验证 `CGVirtualDisplay` 在目标 SDK/系统上的公开可用性、创建限制和权限。若不可用，首版使用现有显示器采集；虚拟显示另立功能阶段。
 6. 验证候选 Metal、D3D12/HLSL、RIO、DXGI 呈现路径可构建和运行。`sendmsg_x` 与 GPU Upload 等优化需有可运行回退。
 7. 对 8×1 96-bit 编码建立小型离线探针，覆盖残差超过模板位宽的输入，先确认 escape/fallback 方案。
@@ -77,7 +77,7 @@
 
 ## R6：远程输入与安全
 
-按 Windows Raw Input → Rust 控制序列化/认证 → UDP → Rust 验证/反重放 → Mac 原生事件注入分段实现。随着消息和授权规则定稿，逐步补充 [交互协议文档](protocol/interaction.md)。先支持鼠标移动和按钮，再支持滚轮与键盘；每类事件单独测控制 RTT 与满载视频下的时延。
+PoC 已按 Windows 视频窗消息 → Rust 序列化 → TCP 47002 → Rust 会话校验 → Mac 原生事件注入接入键鼠，见[交互协议文档](protocol/interaction.md)。后续需补足认证与反重放，分别测量各类事件的控制 RTT 与满载视频下的时延。
 
 只有完成用户配对、消息认证、反重放和系统权限提示后才开放注入。验证断线清理、键盘按下/释放匹配、重复事件、权限撤销、失焦和快速鼠标移动。控制流负载很小不代表它天然安全或一定优先抵达。
 

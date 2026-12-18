@@ -14,10 +14,16 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 
 - [视频传输协议 v1](protocol/video-transport-v1.md)：P0 冻结草案，定义 32 字节公共包头、Hello/HelloAck/Nack 线格式及会话与有界重传语义。
 - [12 bpp 编解码规范 v1](protocol/codec-12bpp-v1.md)：P3 冻结规范，定义 8×1 96-bit（3×`u32` LE）块布局、Ramp16/YCoCg-R DPCM/DirectRgbEscape 模式与跨语言确定性选择规则。
-- [交互协议](protocol/interaction.md)：已冻结鼠标控制协议 v1（UDP 47002，48 字节固定大端序报文，覆盖归一化绝对坐标移动、左/右/中/侧键、拖拽与纵横滚轮）。
+- [交互协议 v2](protocol/interaction.md) 规定 TCP 47002 键鼠帧、扫描码、会话校验、心跳与释放规则。
+- [音频协议 v1](protocol/audio-v1.md) 规定 UDP 47003 的 5 ms 双声道 PCM 包和采集、播放边界。
 
 ## 过程记录
 
+- [Windows 视频等比呈现和前台键盘（2026-12-18）](records/2026-12-18-video-viewport-raw-keyboard.md) 记录黑边坐标、Raw Input 与系统快捷键边界。
+- [串流分辨率与动态换档（2026-12-18）](records/2026-12-18-stream-resolution.md) 记录原生尺寸、档位上限、兼容性及双端换档流程。
+- [Windows 音频端口授权（2026-12-18）](records/2026-12-18-audio-firewall.md) 记录 UDP 47003 无包排查、UAC 请求及规则作用范围。
+- [双击启动、CGDisplayStream 和独立音频（2026-12-18）](records/2026-12-18-displaystream-audio.md) 记录采集兼容性、IOSurface 生命周期及独立音频路径。
+- [控制界面与 TCP 键鼠回传（2026-12-18）](records/2026-12-18-control-ui-tcp-input.md) 记录 uulan 界面移植、键盘映射、协议升级和验证范围。
 - [macOS 发送端 CPU/GPU 功耗优化与鼠标控制记录（2026-12-15）](records/2026-12-15-macos-power-optimization.md)：引入零拷贝 `MTLBuffer` + `sendmsg_x(25)`、零自旋 Pacing、`R32Uint` 编码、元数据级 `dirtyRects` 增量 Slice 及 UDP 47002 反向鼠标控制；实测日常桌面 M4 SoC 功耗仅 **0.453 W**（GPU 0.088 W），144 Hz 动画场景整颗 SoC 从 12.12 W 降至 **6.99 W（-42.3%）**，且 143.25 fps 切换无卡顿、0.5% 丢包恢复率 99.45%。
 - [P4 4K144 12 bpp 接入与 PoC 最终验收报告（2026-12-15）](records/2026-12-15-poc-acceptance.md)：接入 `Block12bppV1` 与 6 档位动态协商、macOS 3 槽异步 Metal 流水线及日常持久化 JSONL 日志；完成 1080p60→4K144 阶梯调优、4K144 0.5% 丢包+故障演练（99.40% 恢复）及 30 分钟连续 4K144 烤机（143.34 fps / 14.30 Gbps / 2.04 亿包 0 过期 0 错 / 内存平稳）。
 - [P3 12 bpp 编解码 CPU Oracle 与 Metal/HLSL 实测（2026-12-15）](records/2026-12-15-p3-codec-12bpp.md)：冻结 `Block12bppV1` 规范与零依赖 CPU Oracle，Metal 编码（含 `CVMetalTextureCache` 零拷贝）与 D3D12 HLSL 解码（含 32 Slice 局部更新）均达成 0 bit 差异；4K 合计 GPU 耗时实测 1.52–2.21 ms（超 `<0.5 ms` 初稿估算但远低于 4K144 帧周期）。
