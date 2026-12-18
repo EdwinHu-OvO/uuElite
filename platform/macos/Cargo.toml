@@ -6,6 +6,9 @@ license.workspace = true
 publish = false
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGDirectDisplay"] }
+dispatch2 = "=0.3.1"
 screencapturekit = { version = "=12.0.2", features = ["macos_15_0"] }
 serde_json = "1"
 apple-cf = { version = "=0.12.0", default-features = false, features = ["cv"] }
@@ -14,7 +17,9 @@ poc-session = { path = "../../crates/poc-session" }
 stream-codec = { path = "../../crates/stream-codec" }
 stream-protocol = { path = "../../crates/stream-protocol" }
 objc2 = "=0.6.5"
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSString", "NSError"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSString", "NSError", "NSDictionary", "NSArray", "NSUUID", "NSValue", "objc2-core-foundation"] }
+objc2-core-audio = { version = "=0.3.2", default-features = false, features = ["std", "AudioHardware", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
+objc2-core-audio-types = { version = "=0.3.2", default-features = false, features = ["CoreAudioBaseTypes"] }
 objc2-metal = { version = "=0.3.2", default-features = false, features = ["MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLLibrary", "MTLBuffer", "MTLTexture", "MTLPixelFormat", "MTLResource", "MTLTypes"] }
 socket2 = "0.5"
 libc = "0.2"

@@ -1,10 +1,7 @@
 use crate::codec::{LiveMetalEncoder, MetalEncodeSlot, PendingMetalEncode};
+use crate::display_stream::{self, Rect, SurfaceLease};
+use apple_cf::cv::{CVPixelBuffer, CVPixelBufferLockFlags};
 use poc_session::{Frame, PacketSlice, Runtime, StreamProfile, VideoTransport, MAX_TX_BATCH};
-use screencapturekit::{
-    cm::{CMSampleBufferExt, CMSampleBufferSCExt, SCFrameStatus},
-    cv::CVPixelBufferLockFlags,
-    prelude::*,
-};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::os::fd::AsRawFd;
 use std::{
@@ -199,7 +196,7 @@ fn socket(bind: SocketAddr, peer: SocketAddr) -> io::Result<UdpSocket> {
 
 struct PendingMetalJob {
     encode: PendingMetalEncode,
-    _sample: CMSampleBuffer,
+    surface: SurfaceLease,
     sid: u32,
     at: Instant,
     slice_mask: u32,
@@ -248,21 +245,26 @@ fn coalesce_slice_runs(profile: &StreamProfile, slice_mask: u32) -> ([(u32, u32,
     (runs, count)
 }
 
-/// Map ScreenCaptureKit `dirty_rects` (output pixel space `0..width x 0..height`, top-left origin)
-/// to the profile's slice bitmask, expanding ±2 rows for scaling filter safety.
-/// Returns `None` when the attachment is missing (caller falls back to full frame), or `Some(0)`
-/// when macOS explicitly reports zero changed area (caller may skip encoding if nothing pending).
-fn dirty_rects_to_slice_mask(profile: &StreamProfile, sample: &CMSampleBuffer) -> Option<u32> {
+/// CGDisplayStream dirty rectangles are borrowed for this callback only.
+fn dirty_rects_to_slice_mask(profile: &StreamProfile, rects: &[Rect]) -> Option<u32> {
     let full_mask = profile.full_slice_mask();
-    let rects = sample.dirty_rects()?;
+    if rects.is_empty() {
+        return None;
+    }
     let h_limit = f64::from(profile.height);
     let mut mask = 0u32;
     for r in rects {
-        if r.size.width <= 0.0 || r.size.height <= 0.0 {
-            continue;
+        if !r.x.is_finite()
+            || !r.y.is_finite()
+            || !r.width.is_finite()
+            || !r.height.is_finite()
+            || r.width <= 0.0
+            || r.height <= 0.0
+        {
+            return None;
         }
-        let y0 = (r.origin.y - 2.0).max(0.0).floor() as u32;
-        let y1 = (r.origin.y + r.size.height + 2.0).min(h_limit).ceil() as u32;
+        let y0 = (r.y - 2.0).max(0.0).floor() as u32;
+        let y1 = (r.y + r.height + 2.0).min(h_limit).ceil() as u32;
         if y1 <= y0 {
             continue;
         }
@@ -274,7 +276,7 @@ fn dirty_rects_to_slice_mask(profile: &StreamProfile, sample: &CMSampleBuffer) -
             }
         }
     }
-    Some(mask & full_mask)
+    (mask != 0).then_some(mask & full_mask)
 }
 
 struct Capture {
@@ -283,36 +285,14 @@ struct Capture {
     metal: Option<Mutex<MetalSubmitState>>,
 }
 
-impl SCStreamOutputTrait for Capture {
-    fn did_output_sample_buffer(&self, sample: CMSampleBuffer, kind: SCStreamOutputType) {
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.process(sample, kind)));
-        if result.is_err() {
-            self.rt.fail("capture callback panic");
-            self.rt.request_quit();
-        }
-    }
-}
-
 impl Capture {
-    fn process(&self, sample: CMSampleBuffer, kind: SCStreamOutputType) {
-        if !matches!(kind, SCStreamOutputType::Screen)
-            || sample.frame_status() != Some(SCFrameStatus::Complete)
-            || !self.rt.enabled.load(Ordering::Relaxed)
-            || !self.rt.connected.load(Ordering::Acquire)
-        {
+    fn process(&self, sid: u32, pixel: CVPixelBuffer, surface: SurfaceLease, dirty: &[Rect]) {
+        if self.rt.active_session() != Some(sid) {
             return;
         }
         let at = Instant::now();
-        let Some(pixel) = sample.pixel_buffer() else {
-            return;
-        };
         let width = usize::from(self.profile.width);
         let height = usize::from(self.profile.height);
-        let sid = self.rt.session.load(Ordering::Acquire);
-        if sid == 0 {
-            return;
-        }
 
         if let Some(ref metal_mutex) = self.metal {
             if pixel.width() != width
@@ -332,7 +312,7 @@ impl Capture {
             let raw_mask = if st.force_full_env || initial_sync {
                 full_mask
             } else {
-                dirty_rects_to_slice_mask(&self.profile, &sample).unwrap_or(full_mask) | pending
+                dirty_rects_to_slice_mask(&self.profile, dirty).unwrap_or(full_mask) | pending
             };
             st.last_sid = sid;
             if raw_mask == 0 {
@@ -383,7 +363,7 @@ impl Capture {
                 Ok(encode) => {
                     let job = PendingMetalJob {
                         encode,
-                        _sample: sample,
+                        surface,
                         sid,
                         at,
                         slice_mask,
@@ -478,7 +458,9 @@ fn capture_loop(
         for slot in slots {
             let _ = free_tx.send(slot);
         }
-        let (pending_tx, pending_rx) = mpsc::sync_channel::<PendingMetalJob>(5);
+        // Every pending job owns one of the slots. Even under load the callback
+        // can hand off a committed command without waiting for GPU completion.
+        let (pending_tx, pending_rx) = mpsc::sync_channel::<PendingMetalJob>(slot_count);
         let retire_rt = rt.clone();
         let retire_profile = profile.clone();
         let retire_free_tx = free_tx.clone();
@@ -487,13 +469,16 @@ fn capture_loop(
                 .name("metal-retire".into())
                 .spawn(move || {
                     while let Ok(job) = pending_rx.recv() {
-                        if retire_rt.quit.load(Ordering::Acquire) {
+                        if retire_rt.active_session() != Some(job.sid) {
                             let _ = retire_free_tx.send(job.encode.into_slot());
                             continue;
                         }
                         let (shared_slot, gpu_ms) =
                             job.encode.wait_completed_zero_copy(retire_free_tx.clone());
-                        drop(job._sample);
+                        drop(job.surface);
+                        if retire_rt.active_session() != Some(job.sid) {
+                            continue;
+                        }
                         retire_rt.record_gpu_encode_ms(gpu_ms);
                         if let Err(err) = retire_rt.publish_zero_copy_frame(
                             &retire_profile,
@@ -525,93 +510,34 @@ fn capture_loop(
         None
     };
 
-    let content = SCShareableContent::get()?;
-    let display = content
-        .displays()
-        .into_iter()
-        .find(|d| d.display_id() == super::capture::main_display())
-        .ok_or("main display unavailable")?;
-    // When running in normal daily-use mode (UUELITE_ANIMATE unset), exclude our own control
-    // window so telemetry updates never self-trigger ScreenCaptureKit on an idle desktop.
-    let animate = std::env::var_os("UUELITE_ANIMATE").is_some();
-    let own_pid = std::process::id() as i32;
-    let excluded_windows: Vec<_> = if animate {
-        Vec::new()
-    } else {
-        content
-            .windows()
-            .into_iter()
-            .filter(|w| {
-                w.owning_application()
-                    .is_some_and(|app| app.process_id() == own_pid)
-            })
-            .collect()
-    };
-    let excluded_refs: Vec<_> = excluded_windows.iter().collect();
-    let filter = SCContentFilter::create()
-        .with_display(&display)
-        .with_excluding_windows(&excluded_refs)
-        .build()?;
-    let default_depth = if profile.codec == CodecMode::Block12bppV1 {
-        6u32
-    } else {
-        3u32
-    };
-    let queue_depth: u32 = std::env::var("UUELITE_QUEUE_DEPTH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default_depth)
-        .clamp(3, 8);
-    let sc_format = if profile.codec == CodecMode::Block12bppV1 {
-        PixelFormat::l10r
-    } else {
-        PixelFormat::BGRA
-    };
-    // Setting minimumFrameInterval exactly equal to display refresh (1/144) causes
-    // ScreenCaptureKit to drop frames whenever two consecutive vsyncs arrive slightly
-    // earlier than nominal 6.944 ms due to compositor jitter.
-    let default_min_fps = if profile.fps_num >= 144 {
-        240u32
-    } else {
-        u32::from(profile.fps_num)
-    };
-    let min_fps: i32 = std::env::var("UUELITE_MIN_FRAME_FPS")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(default_min_fps)
-        .clamp(30, 1000) as i32;
-    let config = SCStreamConfiguration::new()
-        .with_width(u32::from(profile.width))
-        .with_height(u32::from(profile.height))
-        .with_pixel_format(sc_format)
-        .with_queue_depth(queue_depth)
-        .with_shows_cursor(true)
-        .with_minimum_frame_interval(&CMTime::new(i64::from(profile.fps_den), min_fps));
-    let mut stream = SCStream::new(&filter, &config)?;
-    stream.add_output_handler(
-        Capture {
-            rt: rt.clone(),
-            profile,
-            metal,
-        },
-        SCStreamOutputType::Screen,
-    )?;
-    let mut active = false;
-    while !rt.quit.load(Ordering::Relaxed) {
-        let enabled = rt.enabled.load(Ordering::Relaxed);
-        if enabled && !active {
-            stream.start_capture()?;
-            active = true;
-        } else if !enabled && active {
-            stream.stop_capture()?;
-            active = false;
+    let capture = Arc::new(Capture {
+        rt: rt.clone(),
+        profile,
+        metal,
+    });
+    while !rt.quit.load(Ordering::Acquire) {
+        let Some(sid) = rt.active_session() else {
+            rt.wait_wakeup(Duration::from_millis(100));
+            continue;
+        };
+        if rt.active_profile() != capture.profile {
+            // Finish old GPU jobs before constructing a new encoder and slot pool.
+            break;
         }
-        rt.wait_wakeup(Duration::from_millis(250));
+        let owner = Arc::downgrade(&capture);
+        rt.accumulate_dirty_mask(capture.profile.full_slice_mask());
+        if let Err(e) =
+            display_stream::run(&rt, &capture.profile, sid, move |pixel, lease, dirty| {
+                if let Some(capture) = owner.upgrade() {
+                    capture.process(sid, pixel, lease, dirty);
+                }
+            })
+        {
+            rt.fail(e);
+            rt.set_enabled(false);
+        }
     }
-    if active {
-        stream.stop_capture()?;
-    }
-    drop(stream);
+    drop(capture);
     if let Some(handle) = retire_thread {
         let _ = handle.join();
     }
@@ -619,35 +545,22 @@ fn capture_loop(
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    if !super::capture::screen_access() {
-        return Err("Screen recording permission required for this app".into());
-    }
-    let profile = StreamProfile::from_env();
+    let main_display = super::capture::main_display();
+    let display = display_stream::display_info(main_display);
+    let profile = std::env::var("UUELITE_PROFILE")
+        .ok()
+        .and_then(|s| StreamProfile::from_name(&s))
+        .or_else(|| display.and_then(StreamProfile::default_for_display))
+        .unwrap_or_else(StreamProfile::p4_4k144_12bpp);
     let peer = std::env::var("UUELITE_PEER").unwrap_or("169.254.40.73".into());
     let bind = std::env::var("UUELITE_BIND").unwrap_or("169.254.161.184".into());
-    let rt = Runtime::new_with_profile(
-        std::env::var_os("UUELITE_AUTOSTART").is_some(),
-        profile.clone(),
-    );
+    let rt = Runtime::new_with_profile(std::env::var_os("UUELITE_AUTOSTART").is_some(), profile);
+    if let Some(info) = display {
+        rt.set_local_display(info);
+    }
     let mtu_note = check_and_warn_mtu(&rt);
-    let ax_trusted = super::input::accessibility_trusted();
-    let mouse_note = if ax_trusted {
-        "mouse=ok"
-    } else {
-        eprintln!(
-            "Accessibility warning: grant Accessibility to uuElite Capture Probe.app in System Settings for mouse control"
-        );
-        "mouse=needs-Accessibility"
-    };
-    let main_display = super::capture::main_display();
-    let input_thread =
-        match super::input::spawn_mouse_receiver(rt.clone(), bind.clone(), main_display) {
-            Ok(h) => Some(h),
-            Err(e) => {
-                eprintln!("mouse input receiver bind failed: {e}");
-                None
-            }
-        };
+    let input_bind = bind.parse()?;
+    let input_peer = peer.parse()?;
     let make_sockets = move || -> io::Result<(UdpSocket, SendmsgXVideoTransport)> {
         let video = socket(
             format!("{bind}:47000").parse().map_err(io::Error::other)?,
@@ -659,18 +572,51 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         Ok((control, SendmsgXVideoTransport::new(video)))
     };
-    let sockets = make_sockets()?;
+    let input_rt = rt.clone();
+    let input_thread = std::thread::spawn(move || {
+        while !input_rt.quit.load(Ordering::Acquire) {
+            match super::input::spawn_input_receiver(
+                input_rt.clone(),
+                input_bind,
+                input_peer,
+                main_display,
+            ) {
+                Ok(h) => {
+                    let _ = h.join();
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            }
+        }
+    });
+    let audio_rt = rt.clone();
+    let audio = std::thread::Builder::new()
+        .name("coreaudio-tx".into())
+        .spawn(move || super::audio::run(audio_rt, input_bind, input_peer));
+    if let Err(e) = &audio {
+        rt.audio.status(0, 0, &e.to_string());
+    }
     let net_rt = rt.clone();
     let network = std::thread::spawn(move || {
-        let mut sockets = Some(sockets);
         while !net_rt.quit.load(Ordering::Relaxed) {
-            let result =
-                sockets
-                    .take()
-                    .map_or_else(&make_sockets, Ok)
-                    .and_then(|(control, video)| {
-                        poc_session::sender_with_transport(net_rt.clone(), control, video)
-                    });
+            if !net_rt.enabled.load(Ordering::Acquire) {
+                net_rt.wait_wakeup(Duration::from_millis(200));
+                continue;
+            }
+            if !super::capture::screen_access() {
+                net_rt.fail("请在系统设置中允许 uuElite 录制屏幕，再重新启动应用");
+                net_rt.set_enabled(false);
+                continue;
+            }
+            let (control, video) = match make_sockets() {
+                Ok(s) => s,
+                Err(e) => {
+                    net_rt.fail(format!("无法打开网桥，请检查本机地址和端口 · {e}"));
+                    net_rt.set_enabled(false);
+                    continue;
+                }
+            };
+            let result = poc_session::sender_with_transport(net_rt.clone(), control, video);
             match result {
                 Ok(()) => break,
                 Err(e)
@@ -695,19 +641,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => {
                     net_rt.clear();
                     net_rt.fail(e);
-                    net_rt.request_quit();
-                    break;
+                    net_rt.set_enabled(false);
                 }
             }
         }
         net_rt.workers.fetch_sub(1, Ordering::Relaxed);
     });
     let cap_rt = rt.clone();
-    let cap_profile = profile.clone();
     let capture = std::thread::spawn(move || {
-        if let Err(e) = capture_loop(cap_rt.clone(), cap_profile) {
-            cap_rt.fail(e);
-            cap_rt.request_quit();
+        while !cap_rt.quit.load(Ordering::Acquire) {
+            if cap_rt.active_session().is_none() {
+                cap_rt.wait_wakeup(Duration::from_millis(200));
+                continue;
+            }
+            if let Err(e) = capture_loop(cap_rt.clone(), cap_rt.active_profile()) {
+                cap_rt.fail(e);
+                cap_rt.set_enabled(false);
+            }
         }
         cap_rt.workers.fetch_sub(1, Ordering::Relaxed);
     });
@@ -716,15 +666,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let report = poc_session::reporter(rt.clone(), seconds);
-    let status_banner = format!(
-        "macOS sender · {} ({}x{}@{} · {} · {})",
-        profile.name, profile.width, profile.height, profile.fps_num, mtu_note, mouse_note
-    );
+    let status_banner = format!("macOS · CGDisplayStream · {mtu_note}");
     poc_control::run_stream(rt.clone(), status_banner);
     rt.request_quit();
     network.join().map_err(|_| "sender thread panicked")?;
     capture.join().map_err(|_| "capture thread panicked")?;
-    if let Some(h) = input_thread {
+    let _ = input_thread.join();
+    if let Ok(h) = audio {
         let _ = h.join();
     }
     report.join().map_err(|_| "reporter panicked")?;

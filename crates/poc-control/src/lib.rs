@@ -1,11 +1,24 @@
-use gpui::{
-    App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
-};
+use gpui::{App, Bounds, Context, Window, WindowBounds, WindowOptions, prelude::*, px, size};
 use poc_session::Runtime;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
+mod view;
+use view::{Appearance, Page};
+
+pub type AudioPermission = fn(&str, &str) -> Result<(), String>;
+
+enum PermissionState {
+    Idle,
+    Waiting,
+    Done(Result<(), String>),
+}
+
 struct Control {
+    video_draft: Option<(u32, poc_session::video::VideoTarget)>,
+    page: Page,
+    appearance: Appearance,
+    bind: String,
     running: bool,
     started: Instant,
     peer: String,
@@ -13,8 +26,8 @@ struct Control {
     animate: bool,
     platform_status: String,
     runtime: Option<Arc<Runtime>>,
-    previous: (Instant, u64, u64, u64),
-    rates: (f64, f64, f64),
+    audio_permission: Option<AudioPermission>,
+    permission_state: PermissionState,
     cached_metrics: Option<serde_json::Value>,
     last_snapshot: Instant,
 }
@@ -40,200 +53,39 @@ impl Render for Control {
             self.cached_metrics = Some(rt.snapshot());
             self.last_snapshot = Instant::now();
         }
-        let metrics = self.cached_metrics.clone();
-        if let Some(ref m) = metrics {
-            let elapsed = self.previous.0.elapsed().as_secs_f64();
-            if elapsed >= 1.0 {
-                let frames = m["frames"].as_u64().unwrap_or(0);
-                let bytes = m["bytes"].as_u64().unwrap_or(0);
-                let presented = m["presented"].as_u64().unwrap_or(0);
-                self.rates = (
-                    (frames - self.previous.1) as f64 / elapsed,
-                    (bytes - self.previous.2) as f64 * 8.0 / elapsed / 1e9,
-                    (presented - self.previous.3) as f64 / elapsed,
-                );
-                self.previous = (Instant::now(), frames, bytes, presented);
-            }
-        }
-        div()
-            .size_full()
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .bg(rgb(0x10202b))
-            .text_color(rgb(0xe4edf4))
-            .child(div().text_2xl().child(if let Some(ref m) = metrics {
-                format!(
-                    "uuElite · {} desktop stream",
-                    m["profile"].as_str().unwrap_or("live")
-                )
-            } else {
-                "uuElite · P1 platform diagnostics".into()
-            }))
-            .child(format!("Platform: {}  |  GPUI 0.3.0", std::env::consts::OS))
-            .child(self.platform_status.clone())
-            .child(format!(
-                "Peer: {}  |  video 47000 / control 47001 / input 47002",
-                self.peer
-            ))
-            .child("MTU 16000 · UDP 15972 B · pacing catch-up 20 us")
-            .child(
-                div()
-                    .flex()
-                    .gap_4()
-                    .child(
-                        div()
-                            .id("start")
-                            .px_4()
-                            .py_2()
-                            .bg(rgb(0x176b58))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .child(if self.runtime.is_some() {
-                                "Start stream"
-                            } else {
-                                "Start diagnostics"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.running = true;
-                                if let Some(rt) = &this.runtime {
-                                    rt.set_enabled(true);
-                                    this.cached_metrics = Some(rt.snapshot());
-                                    this.last_snapshot = Instant::now();
-                                }
-                                this.started = Instant::now();
-                                cx.notify();
-                                println!("diagnostics_started");
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("stop")
-                            .px_4()
-                            .py_2()
-                            .bg(rgb(0x493b50))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .child("Stop")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.running = false;
-                                if let Some(rt) = &this.runtime {
-                                    rt.set_enabled(false);
-                                    this.cached_metrics = Some(rt.snapshot());
-                                    this.last_snapshot = Instant::now();
-                                }
-                                cx.notify();
-                                println!("diagnostics_stopped");
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("reconnect")
-                            .px_4()
-                            .py_2()
-                            .bg(rgb(0x304c70))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .child("Reconnect")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(rt) = &this.runtime {
-                                    rt.reconnect.fetch_add(1, Ordering::Relaxed);
-                                    rt.set_enabled(true);
-                                    this.cached_metrics = Some(rt.snapshot());
-                                    this.last_snapshot = Instant::now();
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(format!(
-                "Status: {}",
-                if let Some(ref m) = metrics {
-                    m["state"].as_str().unwrap_or("Starting")
-                } else if self.running {
-                    "Local diagnostics running"
-                } else {
-                    "Stopped"
-                }
-            ))
-            .child(format!(
-                "Uptime: {:.1} s",
-                if let Some(ref m) = metrics {
-                    m["elapsed_s"].as_f64().unwrap_or(0.0)
-                } else if self.running {
-                    self.started.elapsed().as_secs_f64()
-                } else {
-                    0.0
-                }
-            ))
-            .child(if let Some(ref m) = metrics {
-                format!(
-                    "Frames {:.1}/s · Present {:.1}/s · {:.3} Gbps · expired {}",
-                    self.rates.0, self.rates.2, self.rates.1, m["expired"]
-                )
-            } else {
-                "Video metrics unavailable in standalone diagnostics".into()
-            })
-            .when_some(metrics, |el, m| {
-                el.child(format!(
-                    "NACK {} · missing {} · recovered {} · resent {} · injected {}",
-                    m["nacks"], m["requested"], m["recovered"], m["retransmitted"], m["injected"]
-                ))
-                .child(format!(
-                    "NACK gap estimate {:.4}% (requested / received)",
-                    100.0 * m["requested"].as_f64().unwrap_or(0.0)
-                        / m["packets"].as_f64().unwrap_or(1.0).max(1.0)
-                ))
-                .child(format!(
-                    "Callback → send P99 {} ms · GPU encode P99 {} ms",
-                    milliseconds(&m["callback_to_send_ms"]["p99"]),
-                    milliseconds(&m["gpu_encode_ms"]["p99"])
-                ))
-                .child(format!(
-                    "Receive → upload P99 {} ms · GPU decode P99 {} ms · Present P99 {} ms",
-                    milliseconds(&m["receive_to_upload_ms"]["p99"]),
-                    milliseconds(&m["gpu_decode_ms"]["p99"]),
-                    milliseconds(&m["present_call_ms"]["p99"])
-                ))
-                .child(format!(
-                    "Errors {} · {}",
-                    m["errors"],
-                    m["last_error"].as_str().unwrap_or("")
-                ))
-                .child(format!(
-                    "Log: {}",
-                    match m["log_path"].as_str() {
-                        Some(p) if !p.is_empty() => p,
-                        _ => "disabled (UUELITE_LOG_DIR=off)",
-                    }
-                ))
-            })
-            .child("Video presentation uses a separate native window.")
-            .when(self.animate, |el| {
-                el.child(
-                    div().h_4().w_16().bg(rgb(0x25cf91)).ml(px((self
-                        .started
-                        .elapsed()
-                        .as_secs_f32()
-                        * 240.0)
-                        % 560.0)),
-                )
-            })
+        self.view(window, cx)
     }
 }
-
 pub fn run() {
-    run_with_status("Platform diagnostics ready".into());
+    run_with_status("本地诊断就绪".into());
 }
 
 pub fn run_with_status(platform_status: String) {
-    run_app(platform_status, None);
+    run_app(platform_status, None, None);
 }
 pub fn run_stream(runtime: Arc<Runtime>, status: String) {
-    run_app(status, Some(runtime));
+    run_app(status, Some(runtime), None);
 }
-fn run_app(platform_status: String, runtime: Option<Arc<Runtime>>) {
+pub fn run_stream_with_audio_permission(
+    runtime: Arc<Runtime>,
+    status: String,
+    request: AudioPermission,
+) {
+    run_app(status, Some(runtime), Some(request));
+}
+fn run_app(
+    platform_status: String,
+    runtime: Option<Arc<Runtime>>,
+    audio_permission: Option<AudioPermission>,
+) {
+    let bind = std::env::var("UUELITE_BIND").unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") {
+            "169.254.161.184"
+        } else {
+            "169.254.40.73"
+        }
+        .into()
+    });
     let peer = std::env::var("UUELITE_PEER").unwrap_or_else(|_| {
         if cfg!(target_os = "macos") {
             "169.254.40.73"
@@ -246,21 +98,37 @@ fn run_app(platform_status: String, runtime: Option<Arc<Runtime>>) {
         .ok()
         .and_then(|v| v.parse::<u64>().ok());
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(850.), px(680.)), cx);
+        let bounds = Bounds::centered(None, size(px(980.), px(700.)), cx);
         let quit_runtime = runtime.clone();
         let poll_runtime = runtime.clone();
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(820.), px(560.))),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("uuElite PoC Control".into()),
+                    title: Some(
+                        if runtime.is_some() {
+                            "uuElite  /  设备"
+                        } else {
+                            "uuElite  /  本机"
+                        }
+                        .into(),
+                    ),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            |_, cx| {
+            move |_, cx| {
                 let now = Instant::now();
                 cx.new(|_| Control {
+                    video_draft: None,
+                    page: if runtime.is_some() {
+                        Page::Devices
+                    } else {
+                        Page::Host
+                    },
+                    appearance: Appearance::System,
+                    bind,
                     running: false,
                     started: now,
                     peer,
@@ -268,8 +136,8 @@ fn run_app(platform_status: String, runtime: Option<Arc<Runtime>>) {
                     animate: std::env::var_os("UUELITE_ANIMATE").is_some(),
                     platform_status,
                     runtime,
-                    previous: (now, 0, 0, 0),
-                    rates: (0.0, 0.0, 0.0),
+                    audio_permission,
+                    permission_state: PermissionState::Idle,
                     cached_metrics: None,
                     last_snapshot: now,
                 })
@@ -303,6 +171,11 @@ fn run_app(platform_status: String, runtime: Option<Arc<Runtime>>) {
             struct UiDigest {
                 enabled: bool,
                 connected: bool,
+                input_connected: bool,
+                input_permitted: bool,
+                audio_revision: u64,
+                video_revision: u64,
+                performance: String,
                 session: u32,
                 frames: u64,
                 presented: u64,
@@ -330,14 +203,19 @@ fn run_app(platform_status: String, runtime: Option<Arc<Runtime>>) {
                     break;
                 }
                 // On an idle desktop (no UUELITE_ANIMATE), avoid repainting the control window
-                // when counters/state have not changed; otherwise GPUI repaints re-trigger
-                // ScreenCaptureKit and keep the 4K pipeline awake at the timer rate.
+                // when counters/state have not changed. A visible control window is
+                // part of the desktop captured by CGDisplayStream.
                 let should_notify = if animate {
                     true
                 } else if let Some(rt) = &poll_runtime {
                     let digest = UiDigest {
                         enabled: rt.enabled.load(Ordering::Relaxed),
                         connected: rt.connected.load(Ordering::Relaxed),
+                        input_connected: rt.input_connected.load(Ordering::Relaxed),
+                        input_permitted: rt.input_permitted.load(Ordering::Relaxed),
+                        audio_revision: rt.audio.revision.load(Ordering::Acquire),
+                        video_revision: rt.video_revision.load(Ordering::Acquire),
+                        performance: rt.performance.lock().unwrap().clone(),
                         session: rt.session.load(Ordering::Relaxed),
                         frames: rt.frames.load(Ordering::Relaxed),
                         presented: rt.presented.load(Ordering::Relaxed),
@@ -349,7 +227,7 @@ fn run_app(platform_status: String, runtime: Option<Arc<Runtime>>) {
                     last_digest = Some(digest);
                     changed
                 } else {
-                    false
+                    view.read_with(cx, |this, _| this.running).unwrap_or(false)
                 };
                 if should_notify {
                     let _ = view.update(cx, |_, _, cx| cx.notify());

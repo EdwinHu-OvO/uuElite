@@ -1,13 +1,15 @@
-use poc_session::{decode_mouse_input, Runtime, INPUT_PORT};
+use crate::keymap::{key_flags, Keyboard};
+use poc_session::{input::receive, Runtime, INPUT_PORT};
 use std::{
     ffi::c_void,
-    net::UdpSocket,
+    io,
+    net::{IpAddr, TcpListener},
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
 use stream_protocol::{
-    MouseButton, MouseEventKind, MouseInputPayload, MOUSE_MASK_BACK, MOUSE_MASK_FORWARD,
-    MOUSE_MASK_LEFT, MOUSE_MASK_MIDDLE, MOUSE_MASK_RIGHT,
+    InputEvent, KeyAction, MouseButton, MouseEventKind, MouseInputPayload, MOUSE_MASK_BACK,
+    MOUSE_MASK_FORWARD, MOUSE_MASK_LEFT, MOUSE_MASK_MIDDLE, MOUSE_MASK_RIGHT,
 };
 
 #[repr(C)]
@@ -47,6 +49,7 @@ const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
 const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
 const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -57,6 +60,8 @@ extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
+    fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventCreateMouseEvent(
         source: *const c_void,
         mouse_type: u32,
@@ -79,25 +84,29 @@ pub fn accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
-struct MouseInjector {
+struct InputInjector {
     display_id: u32,
     bounds: CGRect,
     bounds_refreshed: Instant,
-    last_seq: Option<u32>,
+    keyboard: Keyboard,
+    buttons: u8,
+    last_pos: CGPoint,
     last_click_at: Instant,
     last_click_btn: MouseButton,
     last_click_pos: CGPoint,
     click_count: i64,
 }
 
-impl MouseInjector {
+impl InputInjector {
     fn new(display_id: u32) -> Self {
         let bounds = unsafe { CGDisplayBounds(display_id) };
         Self {
             display_id,
             bounds,
             bounds_refreshed: Instant::now(),
-            last_seq: None,
+            keyboard: Keyboard::default(),
+            buttons: 0,
+            last_pos: bounds.origin,
             last_click_at: Instant::now() - Duration::from_secs(10),
             last_click_btn: MouseButton::None,
             last_click_pos: CGPoint { x: 0.0, y: 0.0 },
@@ -118,9 +127,51 @@ impl MouseInjector {
         }
     }
 
-    fn is_newer_seq(seq: u32, prev: u32) -> bool {
-        let diff = seq.wrapping_sub(prev);
-        diff != 0 && diff < 0x8000_0000
+    fn post_key(&self, key: u16, action: KeyAction) {
+        unsafe {
+            let event = CGEventCreateKeyboardEvent(std::ptr::null(), key, action != KeyAction::Up);
+            if event.is_null() {
+                return;
+            }
+            CGEventSetFlags(event, self.keyboard.flags() | key_flags(key));
+            if action == KeyAction::Repeat {
+                CGEventSetIntegerValueField(event, K_CG_KEYBOARD_EVENT_AUTOREPEAT, 1);
+            }
+            CGEventPost(K_CG_HID_EVENT_TAP, event);
+            CFRelease(event);
+        }
+    }
+
+    fn apply(&mut self, event: InputEvent) {
+        match event {
+            InputEvent::Mouse(msg) => self.apply_mouse(msg),
+            InputEvent::Keyboard(msg) => {
+                if let Some(key) = self.keyboard.update(msg) {
+                    self.post_key(key, msg.action);
+                }
+            }
+            InputEvent::ReleaseAll => {
+                for button in [
+                    MouseButton::Left,
+                    MouseButton::Right,
+                    MouseButton::Middle,
+                    MouseButton::Back,
+                    MouseButton::Forward,
+                ] {
+                    if self.buttons & button_mask(button) != 0 {
+                        if let Some((kind, cg_btn)) = button_up_event(button) {
+                            self.post_mouse(kind, self.last_pos, cg_btn, Some(self.click_count));
+                        }
+                    }
+                }
+                self.buttons = 0;
+                self.last_click_btn = MouseButton::None;
+                while let Some(key) = self.keyboard.release_next() {
+                    self.post_key(key, KeyAction::Up);
+                }
+            }
+            InputEvent::Heartbeat => {}
+        }
     }
 
     fn post_mouse(&self, ev_type: u32, pos: CGPoint, cg_btn: u32, click_state: Option<i64>) {
@@ -132,31 +183,28 @@ impl MouseInjector {
             if let Some(count) = click_state {
                 CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, count);
             }
+            CGEventSetFlags(ev, self.keyboard.flags());
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev);
         }
     }
 
-    fn apply(&mut self, msg: MouseInputPayload) {
-        if let Some(prev) = self.last_seq {
-            if !Self::is_newer_seq(msg.seq, prev) && msg.kind == MouseEventKind::Move {
-                return;
-            }
-        }
-        self.last_seq = Some(msg.seq);
-
+    fn apply_mouse(&mut self, msg: MouseInputPayload) {
         let pos = self.map_point(msg.x_norm, msg.y_norm);
+        self.last_pos = pos;
         match msg.kind {
             MouseEventKind::Move => {
-                let (ev_type, cg_btn) = if (msg.buttons_mask & MOUSE_MASK_LEFT) != 0 {
+                // A drag must have started on this connection, even after a fast reconnect.
+                let held = msg.buttons_mask & self.buttons;
+                let (ev_type, cg_btn) = if (held & MOUSE_MASK_LEFT) != 0 {
                     (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
-                } else if (msg.buttons_mask & MOUSE_MASK_RIGHT) != 0 {
+                } else if (held & MOUSE_MASK_RIGHT) != 0 {
                     (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
-                } else if (msg.buttons_mask & MOUSE_MASK_MIDDLE) != 0 {
+                } else if (held & MOUSE_MASK_MIDDLE) != 0 {
                     (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
-                } else if (msg.buttons_mask & MOUSE_MASK_BACK) != 0 {
+                } else if (held & MOUSE_MASK_BACK) != 0 {
                     (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 3)
-                } else if (msg.buttons_mask & MOUSE_MASK_FORWARD) != 0 {
+                } else if (held & MOUSE_MASK_FORWARD) != 0 {
                     (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 4)
                 } else {
                     (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
@@ -164,6 +212,10 @@ impl MouseInjector {
                 self.post_mouse(ev_type, pos, cg_btn, None);
             }
             MouseEventKind::ButtonDown => {
+                if self.buttons & button_mask(msg.button) != 0 {
+                    return;
+                }
+                self.buttons |= button_mask(msg.button);
                 let now = Instant::now();
                 let near = (pos.x - self.last_click_pos.x).abs() <= 5.0
                     && (pos.y - self.last_click_pos.y).abs() <= 5.0;
@@ -183,6 +235,10 @@ impl MouseInjector {
                 }
             }
             MouseEventKind::ButtonUp => {
+                if self.buttons & button_mask(msg.button) == 0 {
+                    return;
+                }
+                self.buttons &= !button_mask(msg.button);
                 if let Some((ev_type, cg_btn)) = button_up_event(msg.button) {
                     self.post_mouse(ev_type, pos, cg_btn, Some(self.click_count));
                 }
@@ -201,6 +257,7 @@ impl MouseInjector {
                             dx,
                         );
                         if !ev.is_null() {
+                            CGEventSetFlags(ev, self.keyboard.flags());
                             CGEventPost(K_CG_HID_EVENT_TAP, ev);
                             CFRelease(ev);
                         }
@@ -208,6 +265,13 @@ impl MouseInjector {
                 }
             }
         }
+    }
+}
+
+fn button_mask(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::None => 0,
+        _ => 1 << (button as u8 - 1),
     }
 }
 
@@ -233,50 +297,46 @@ fn button_up_event(btn: MouseButton) -> Option<(u32, u32)> {
     }
 }
 
-/// Spawn a dedicated blocking UDP listener on `bind:47002` that injects verified
-/// Windows -> macOS mouse events via CoreGraphics with sub-millisecond wakeup latency
-/// and 0% idle CPU.
-pub fn spawn_mouse_receiver(
+pub fn spawn_input_receiver(
     rt: Arc<Runtime>,
-    bind: String,
+    bind: IpAddr,
+    peer: IpAddr,
     display_id: u32,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let sock = UdpSocket::bind(format!("{bind}:{INPUT_PORT}"))?;
-    sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+) -> io::Result<std::thread::JoinHandle<()>> {
+    let listener = TcpListener::bind((bind, INPUT_PORT))?;
+    listener.set_nonblocking(true)?;
+    rt.input_permitted
+        .store(accessibility_trusted(), Ordering::Release);
     std::thread::Builder::new()
-        .name("mouse-input-rx".into())
+        .name("input-rx".into())
         .spawn(move || {
-            let mut injector = MouseInjector::new(display_id);
-            let mut buf = [0u8; 128];
-            let mut last_sid = 0u32;
+            let mut injector = InputInjector::new(display_id);
+            let mut checked = Instant::now();
+            let mut permitted = || {
+                if checked.elapsed() >= Duration::from_secs(1) {
+                    rt.input_permitted
+                        .store(accessibility_trusted(), Ordering::Release);
+                    checked = Instant::now();
+                }
+                rt.input_permitted.load(Ordering::Acquire)
+            };
             while !rt.quit.load(Ordering::Acquire) {
-                let n = match sock.recv(&mut buf) {
-                    Ok(n) => n,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        continue;
+                permitted();
+                match listener.accept() {
+                    Ok((stream, addr)) => {
+                        if addr.ip() == peer && stream.set_nonblocking(false).is_ok() {
+                            let _ =
+                                receive(&rt, stream, &mut permitted, |event| injector.apply(event));
+                        }
                     }
-                    Err(_) => break,
-                };
-                if !rt.connected.load(Ordering::Acquire) {
-                    continue;
-                }
-                let sid = rt.session.load(Ordering::Acquire);
-                if sid == 0 {
-                    continue;
-                }
-                if sid != last_sid {
-                    injector.last_seq = None;
-                    last_sid = sid;
-                }
-                if let Some(msg) = decode_mouse_input(&buf[..n], sid) {
-                    injector.apply(msg);
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        rt.warn(format!("键鼠 TCP 连接失败：{e}"));
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
                 }
             }
         })

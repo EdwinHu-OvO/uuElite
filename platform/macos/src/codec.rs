@@ -351,6 +351,7 @@ impl PendingMetalEncode {
 
     /// Release the command buffer and `CVMetalTexture`, returning the output slot for reuse.
     pub fn into_slot(self) -> MetalEncodeSlot {
+        self.cmd.waitUntilCompleted();
         self.slot
     }
 }
@@ -363,7 +364,7 @@ pub struct LiveMetalEncoder {
     frame_bytes: usize,
 }
 
-// Accessed exclusively inside a Mutex on the ScreenCaptureKit callback queue.
+// Accessed exclusively inside a Mutex on the display callback queue.
 unsafe impl Send for LiveMetalEncoder {}
 
 impl LiveMetalEncoder {
@@ -393,7 +394,7 @@ impl LiveMetalEncoder {
         &self.encoder.device_name
     }
 
-    /// Submit a live ScreenCaptureKit `l10r` `CVPixelBuffer` zero-copy to the Metal command queue
+    /// Submit a live IOSurface-backed `l10r` `CVPixelBuffer` zero-copy to the Metal command queue
     /// without blocking on GPU completion, encoding only the specified `(row_start, row_count, block_base)` runs.
     pub fn submit_l10r_runs(
         &self,

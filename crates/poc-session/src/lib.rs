@@ -17,11 +17,14 @@ use stream_core::{
     ReceiveEvent, Receiver, ReceiverConfig, SendRing, SliceMetadata, StoredFrame,
 };
 use stream_protocol::{
-    CodecMode, FrameMetaPayload, HelloPayload, MessageType, MouseInputPayload, NackPayload,
-    PacketHeader, PacketRef, PixelFormat, FLAG_PARTIAL_FRAME, FLAG_RETRANSMISSION, FRAME_META_LEN,
-    HEADER_LEN, HELLO_FLAG_NACK, HELLO_FLAG_PARTIAL_SLICES, HELLO_LEN, MOUSE_INPUT_LEN, NACK_LEN,
+    CodecMode, FrameMetaPayload, HelloPayload, MessageType, NackPayload, PacketHeader, PacketRef,
+    PixelFormat, FLAG_PARTIAL_FRAME, FLAG_RETRANSMISSION, FRAME_META_LEN, HEADER_LEN,
+    HELLO_FLAG_NACK, HELLO_FLAG_PARTIAL_SLICES, HELLO_LEN, NACK_LEN,
 };
 
+pub mod audio;
+pub mod input;
+pub mod video;
 pub const INPUT_PORT: u16 = 47002;
 
 pub const WIDTH: usize = 1920;
@@ -37,7 +40,7 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamProfile {
-    pub name: &'static str,
+    pub name: String,
     pub codec: CodecMode,
     pub pixel_format: PixelFormat,
     pub width: u16,
@@ -69,7 +72,7 @@ impl StreamProfile {
             });
         }
         Self {
-            name: "1080p60-raw",
+            name: "1080p60-raw".into(),
             codec: CodecMode::RawPassthrough,
             pixel_format: PixelFormat::Bgra8,
             width: 1920,
@@ -88,7 +91,7 @@ impl StreamProfile {
     }
 
     fn codec_12bpp(
-        name: &'static str,
+        name: &str,
         width: u16,
         height: u16,
         fps_num: u16,
@@ -97,7 +100,7 @@ impl StreamProfile {
         slice_deadline_ms: u64,
     ) -> Self {
         let slice_geoms = slice_geometries(u32::from(width), u32::from(height), u32::from(slices))
-            .expect("valid static 12bpp profile geometry");
+            .expect("validated 12bpp profile geometry");
         let slice_height_max = slice_geoms
             .iter()
             .map(|s| s.row_count as u16)
@@ -111,7 +114,7 @@ impl StreamProfile {
             .map(|s| s.byte_len.div_ceil(MAX_PAYLOAD) as u64)
             .sum();
         Self {
-            name,
+            name: name.to_owned(),
             codec: CodecMode::Block12bppV1,
             pixel_format: PixelFormat::Argb2101010LePacked,
             width,
@@ -178,9 +181,17 @@ impl StreamProfile {
     }
 
     pub fn from_hello(hello: HelloPayload) -> Option<Self> {
-        Self::all_supported()
-            .into_iter()
-            .find(|p| p.to_hello() == hello)
+        let profile = match hello.codec {
+            CodecMode::RawPassthrough => Self::p2_1080p60_raw(),
+            CodecMode::Block12bppV1 => Self::for_target(video::VideoTarget {
+                size: video::Size {
+                    width: hello.width,
+                    height: hello.height,
+                },
+                fps: hello.fps_num,
+            })?,
+        };
+        (profile.to_hello() == hello).then_some(profile)
     }
 
     pub fn to_hello(&self) -> HelloPayload {
@@ -322,6 +333,7 @@ impl VideoTransport for UdpVideoTransport {
 
 #[derive(Default)]
 struct Status {
+    video: video::VideoSettings,
     state: String,
     last_error: String,
     log_path: String,
@@ -372,10 +384,17 @@ fn distribution(mut v: Vec<f64>) -> serde_json::Value {
 }
 
 pub struct Runtime {
+    pub video_revision: AtomicU64,
+    pub audio: audio::AudioState,
+    pub show_stats: AtomicBool,
+    pub performance: Mutex<String>,
     pub enabled: AtomicBool,
     pub quit: AtomicBool,
     pub reconnect: AtomicU64,
     pub connected: AtomicBool,
+    pub input_connected: AtomicBool,
+    pub input_permitted: AtomicBool,
+    pub swap_ctrl_cmd: AtomicBool,
     pub session: AtomicU32,
     pub captured: AtomicU64,
     pub presented: AtomicU64,
@@ -414,10 +433,17 @@ impl Runtime {
 
     pub fn new_with_profile(enabled: bool, initial_profile: StreamProfile) -> Arc<Self> {
         Arc::new(Self {
+            video_revision: AtomicU64::new(0),
+            audio: audio::AudioState::default(),
+            show_stats: AtomicBool::new(true),
+            performance: Mutex::new(String::new()),
             enabled: AtomicBool::new(enabled),
             quit: AtomicBool::new(false),
             reconnect: AtomicU64::new(0),
             connected: AtomicBool::new(false),
+            input_connected: AtomicBool::new(false),
+            input_permitted: AtomicBool::new(true),
+            swap_ctrl_cmd: AtomicBool::new(true),
             session: AtomicU32::new(0),
             captured: AtomicU64::new(0),
             presented: AtomicU64::new(0),
@@ -459,8 +485,14 @@ impl Runtime {
 
     pub fn set_active_profile(&self, profile: StreamProfile) {
         self.status.lock().unwrap().active_profile.0 = profile;
+        self.reset_profile_buffers();
+    }
+
+    fn reset_profile_buffers(&self) {
         self.pool.lock().unwrap().clear();
         self.packed_pool.lock().unwrap().clear();
+        *self.latencies.lock().unwrap() = Latencies::default();
+        self.video_revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn request_quit(&self) {
@@ -469,8 +501,23 @@ impl Runtime {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
+        if enabled {
+            let mut status = self.status.lock().unwrap();
+            if status.state == "Error" {
+                status.last_error.clear();
+            }
+        }
         self.enabled.store(enabled, Ordering::Release);
         self.notify_waiters();
+    }
+
+    pub fn active_session(&self) -> Option<u32> {
+        let sid = self.session.load(Ordering::Acquire);
+        (sid != 0
+            && self.enabled.load(Ordering::Acquire)
+            && self.connected.load(Ordering::Acquire)
+            && !self.quit.load(Ordering::Acquire))
+        .then_some(sid)
     }
 
     pub fn notify_waiters(&self) {
@@ -697,15 +744,18 @@ impl Runtime {
 
     pub fn publish(&self, frame: Frame) {
         let full_mask = self.active_profile().full_slice_mask();
-        let is_full = frame.slice_mask == 0 || (frame.slice_mask & full_mask) == full_mask;
+        let is_full = |f: &Frame| f.slice_mask == 0 || (f.slice_mask & full_mask) == full_mask;
         let mut evicted = Vec::new();
         {
             let mut q = self.latest.lock().unwrap();
-            if is_full {
+            if is_full(&frame) {
                 evicted.extend(q.drain(..));
             } else {
                 while q.len() >= 4 {
-                    if let Some(old) = q.pop_front() {
+                    // A new DXGI window may take several frames to initialize.
+                    // Keep the base image until it can consume partial updates.
+                    let index = usize::from(q.front().is_some_and(is_full));
+                    if let Some(old) = q.remove(index) {
                         evicted.push(old);
                     }
                 }
@@ -726,14 +776,23 @@ impl Runtime {
     /// Pop the next frame immediately, or block on the mailbox condvar until a frame
     /// arrives, a state change wakes waiters, or `timeout` elapses.
     pub fn take_wait(&self, timeout: Duration) -> Option<Frame> {
+        self.take_matching(None, timeout)
+    }
+
+    /// The previous window can still be waiting on the mailbox when a new
+    /// session publishes its first full frame. Leave that frame for its owner.
+    pub fn take_for_session(&self, sid: u32, timeout: Duration) -> Option<Frame> {
+        self.take_matching(Some(sid), timeout)
+    }
+
+    fn take_matching(&self, sid: Option<u32>, timeout: Duration) -> Option<Frame> {
         let mut q = self.latest.lock().unwrap();
-        if let Some(frame) = q.pop_front() {
-            return Some(frame);
+        if q.is_empty() && !self.quit.load(Ordering::Acquire) {
+            (q, _) = self.latest_ready.wait_timeout(q, timeout).unwrap();
         }
-        if self.quit.load(Ordering::Acquire) {
+        if sid.is_some_and(|id| q.front().is_some_and(|frame| frame.session != id)) {
             return None;
         }
-        let (mut q, _) = self.latest_ready.wait_timeout(q, timeout).unwrap();
         q.pop_front()
     }
 
@@ -747,6 +806,8 @@ impl Runtime {
     }
 
     pub fn clear(&self) {
+        self.clear_peer_display();
+        self.performance.lock().unwrap().clear();
         let (old_frames, old_tx, old_zc) = {
             let mut q = self.latest.lock().unwrap();
             let old_frames: Vec<Frame> = q.drain(..).collect();
@@ -817,7 +878,7 @@ impl Runtime {
                 s.state.clone(),
                 s.last_error.clone(),
                 s.log_path.clone(),
-                s.active_profile.0.name,
+                s.active_profile.0.name.clone(),
             )
         };
         let unix_s = unix_timestamp_secs();
@@ -829,6 +890,9 @@ impl Runtime {
             "state": state,
             "enabled": self.enabled.load(Ordering::Relaxed),
             "connected": self.connected.load(Ordering::Relaxed),
+            "input_connected": self.input_connected.load(Ordering::Relaxed),
+            "input_permitted": self.input_permitted.load(Ordering::Relaxed),
+            "audio": self.audio.snapshot(),
             "session": self.session.load(Ordering::Relaxed),
             "captured": self.captured.load(Ordering::Relaxed),
             "frames": self.frames.load(Ordering::Relaxed),
@@ -915,33 +979,6 @@ fn encode_nack(session: u32, nack: NackPayload) -> [u8; HEADER_LEN + NACK_LEN] {
     h.encode(&mut b).unwrap();
     nack.encode(&mut b[HEADER_LEN..]).unwrap();
     b
-}
-
-pub fn encode_mouse_input(
-    session: u32,
-    input: MouseInputPayload,
-) -> [u8; HEADER_LEN + MOUSE_INPUT_LEN] {
-    let mut b = [0u8; HEADER_LEN + MOUSE_INPUT_LEN];
-    let mut h = PacketHeader::new(MessageType::MouseInput, MOUSE_INPUT_LEN).unwrap();
-    h.session_id = session;
-    h.config_epoch = 1;
-    h.encode(&mut b).unwrap();
-    input.encode(&mut b[HEADER_LEN..]).unwrap();
-    b
-}
-
-pub fn decode_mouse_input(datagram: &[u8], expected_session: u32) -> Option<MouseInputPayload> {
-    if expected_session == 0 {
-        return None;
-    }
-    let p = PacketRef::decode(datagram).ok()?;
-    if p.header.msg_type != MessageType::MouseInput
-        || p.header.session_id != expected_session
-        || p.header.config_epoch != 1
-    {
-        return None;
-    }
-    MouseInputPayload::decode(p.payload).ok()
 }
 
 fn encode_frame_meta_parts(
@@ -1092,10 +1129,7 @@ pub fn sender_with_transport<T: VideoTransport>(
     mut video: T,
 ) -> io::Result<()> {
     control.set_nonblocking(true)?;
-    let profile = runtime.active_profile();
-    let expected_hello = profile.to_hello();
-    let staleness_limit = profile.frame_staleness_limit();
-    let use_zero_copy_tx = profile.codec == CodecMode::Block12bppV1;
+    let mut profile = runtime.active_profile();
     let tx_batch: usize = std::env::var("UUELITE_TX_BATCH")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -1115,21 +1149,22 @@ pub fn sender_with_transport<T: VideoTransport>(
     let mut buffer = [0; MAX_UDP];
     let mut fid = 0u32;
     let catchup_us = if tx_batch >= 8 { 100 } else { 20 };
-    let mut pacer = Pacer::new(
-        std::env::var("UUELITE_PACING_MBPS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(profile.default_pacing_mbps)
-            .clamp(500, 2200)
-            * 1_000_000,
-        catchup_us,
-    );
+    let pacing = std::env::var("UUELITE_PACING_MBPS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok());
+    let make_pacer = |p: &StreamProfile| {
+        Pacer::new(
+            pacing.unwrap_or(p.default_pacing_mbps).clamp(500, 2200) * 1_000_000,
+            catchup_us,
+        )
+    };
+    let mut pacer = make_pacer(&profile);
     let mut ranges = Vec::with_capacity(profile.total_packets as usize);
 
     while !runtime.quit.load(Ordering::Acquire) {
         let now = Instant::now();
         let enabled = runtime.enabled.load(Ordering::Acquire);
-        let next_generation = runtime.reconnect.load(Ordering::Relaxed);
+        let next_generation = runtime.reconnect.load(Ordering::Acquire);
         if sid != 0
             && (!enabled
                 || generation != next_generation
@@ -1149,6 +1184,11 @@ pub fn sender_with_transport<T: VideoTransport>(
             continue;
         }
         if sid == 0 {
+            if let Some(new_profile) = runtime.take_local_request() {
+                profile = new_profile;
+                pacer = make_pacer(&profile);
+                last_tx_at = now - TIMEOUT;
+            }
             sid = new_session()?;
             last_peer = now;
             last_hello = now - TIMEOUT;
@@ -1159,12 +1199,17 @@ pub fn sender_with_transport<T: VideoTransport>(
         {
             send(
                 &control,
-                &encode_hello_for(MessageType::Hello, sid, expected_hello),
+                &encode_hello_for(MessageType::Hello, sid, profile.to_hello()),
             )?;
             last_hello = now;
         }
         if now.duration_since(last_beat) > Duration::from_millis(250) {
             let _ = control.send(&encode_empty(MessageType::Heartbeat, sid));
+            if runtime.active_session() == Some(sid) {
+                if let Some(display) = runtime.local_display() {
+                    let _ = control.send(&display.encode(sid));
+                }
+            }
             last_beat = now;
         }
         sender_control(
@@ -1200,7 +1245,8 @@ pub fn sender_with_transport<T: VideoTransport>(
             Duration::from_millis(100)
         };
 
-        if use_zero_copy_tx {
+        let staleness_limit = profile.frame_staleness_limit();
+        if profile.codec == CodecMode::Block12bppV1 {
             let Some(zc) = runtime.take_zc_wait(wait_timeout) else {
                 continue;
             };
@@ -1501,6 +1547,12 @@ fn sender_control<T: VideoTransport>(
                     rt.session.store(sid, Ordering::Release);
                     rt.sessions.fetch_add(1, Ordering::Relaxed);
                     rt.state("Streaming");
+                    rt.notify_waiters();
+                }
+            }
+            MessageType::VideoRequest if rt.active_session() == Some(sid) => {
+                if let Some(target) = video::VideoTarget::decode(p, sid) {
+                    rt.request_video(target);
                 }
             }
             MessageType::Heartbeat if p.payload.is_empty() => {
@@ -1703,6 +1755,9 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
                 };
                 if p.header.msg_type == MessageType::Hello {
                     if let Some(negotiated) = decode_valid_hello(p) {
+                        if sid == p.header.session_id && negotiated != active_profile {
+                            continue;
+                        }
                         if sid != p.header.session_id {
                             rt.clear();
                             sid = p.header.session_id;
@@ -1738,6 +1793,10 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
                             ),
                         )?;
                     }
+                } else if p.header.msg_type == MessageType::DisplayInfo {
+                    if let Some(info) = video::DisplayInfo::decode(p, sid) {
+                        rt.set_peer_display(info);
+                    }
                 } else if sid != 0
                     && p.header.session_id == sid
                     && p.header.config_epoch == 1
@@ -1753,6 +1812,9 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
         }
         if sid != 0 && now.duration_since(beat) > Duration::from_millis(250) {
             let _ = s.control.send(&encode_empty(MessageType::Heartbeat, sid));
+            if let Some(target) = rt.peer_request() {
+                let _ = s.control.send(&target.encode(sid));
+            }
             beat = now;
         }
         let n = match s.video.recv(&mut buffer) {
@@ -1926,13 +1988,59 @@ impl SessionLogger {
     }
 }
 
+// Derive all bar text from the reporter's existing snapshots. The Win32 message
+// loop never sorts latency samples or takes a lock used by the GPU submit path.
+fn performance_bar(
+    profile: &StreamProfile,
+    snap: &serde_json::Value,
+    previous: &serde_json::Value,
+    seconds: f64,
+) -> String {
+    let delta = |key: &str| {
+        snap[key]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_sub(previous[key].as_u64().unwrap_or(0)) as f64
+            / seconds.max(0.001)
+    };
+    let p99 = |key: &str| {
+        snap[key]["p99"]
+            .as_f64()
+            .map(|ms| format!("{ms:.2}"))
+            .unwrap_or_else(|| "—".into())
+    };
+    let codec = if profile.codec == CodecMode::Block12bppV1 {
+        "12 bpp"
+    } else {
+        "BGRA"
+    };
+    let (fps, stage, latency, gpu) = if cfg!(target_os = "macos") {
+        (
+            delta("frames"),
+            "采集→发送",
+            p99("callback_to_send_ms"),
+            p99("gpu_encode_ms"),
+        )
+    } else {
+        (
+            delta("presented"),
+            "接收→上传",
+            p99("receive_to_upload_ms"),
+            p99("gpu_decode_ms"),
+        )
+    };
+    let gbps = delta("bytes") * 8.0 / 1e9;
+    format!("{}×{} {codec}  ·  {fps:.1} fps  ·  {gbps:.2} Gbps  ·  {stage} P99 {latency} ms  ·  GPU P99 {gpu} ms  ·  NACK {}  ·  过期 {}",
+        profile.width, profile.height, snap["nacks"], snap["expired"])
+}
+
 pub fn reporter(rt: Arc<Runtime>, seconds: u64) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let start = Instant::now();
         let faults = std::env::var("UUELITE_TEST_FAULTS").is_ok_and(|v| v == "1");
         let mut logger = resolve_log_dir().and_then(|dir| {
             let prof = rt.active_profile();
-            match SessionLogger::open_in(dir, prof.name) {
+            match SessionLogger::open_in(dir, &prof.name) {
                 Ok(l) => {
                     let path_str = l.path.to_string_lossy().into_owned();
                     rt.set_log_path(&path_str);
@@ -1948,9 +2056,23 @@ pub fn reporter(rt: Arc<Runtime>, seconds: u64) -> std::thread::JoinHandle<()> {
         let mut last_state = String::new();
         let mut last_errors = 0u64;
         let mut step = 0;
+        let mut previous = rt.snapshot();
+        let mut tick = Instant::now();
         while !rt.quit.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_secs(1));
             let snap = rt.snapshot();
+            let now = Instant::now();
+            let sid = snap["session"].as_u64().unwrap_or_default() as u32;
+            if rt.active_session() == Some(sid) {
+                let text = performance_bar(
+                    &rt.active_profile(),
+                    &snap,
+                    &previous,
+                    now.duration_since(tick).as_secs_f64(),
+                );
+                *rt.performance.lock().unwrap() = text;
+            }
+            tick = now;
             let line = snap.to_string();
             println!("{line}");
             let cur_state = snap["state"].as_str().unwrap_or("");
@@ -1963,6 +2085,7 @@ pub fn reporter(rt: Arc<Runtime>, seconds: u64) -> std::thread::JoinHandle<()> {
                 last_state = cur_state.to_string();
             }
             last_errors = cur_errors;
+            previous = snap;
             if faults {
                 let elapsed = start.elapsed().as_secs();
                 match step {
@@ -2131,6 +2254,54 @@ mod tests {
     }
 
     #[test]
+    fn partial_updates_do_not_evict_base_while_new_window_starts() {
+        let rt = Runtime::new_with_profile(true, StreamProfile::p4_4k144_12bpp());
+        for id in 1..=8 {
+            rt.publish(Frame {
+                bytes: vec![],
+                at: Instant::now(),
+                id,
+                session: 1,
+                slice_mask: if id == 1 { u32::MAX } else { 1 },
+            });
+        }
+        let ids: Vec<_> = std::iter::from_fn(|| rt.take())
+            .map(|frame| frame.id)
+            .collect();
+        assert_eq!(ids, [1, 6, 7, 8]);
+    }
+
+    #[test]
+    fn old_window_leaves_first_frame_for_new_session() {
+        let rt = Runtime::new(true);
+        rt.publish(Frame {
+            bytes: vec![1],
+            at: Instant::now(),
+            id: 1,
+            session: 42,
+            slice_mask: u32::MAX,
+        });
+        assert!(rt.take_for_session(41, Duration::ZERO).is_none());
+        assert_eq!(rt.take_for_session(42, Duration::ZERO).unwrap().id, 1);
+    }
+
+    #[test]
+    fn performance_uses_elapsed_time_and_local_stage_samples() {
+        let rt = Runtime::new(true);
+        let before = rt.snapshot();
+        rt.bytes.store(250_000_000, Ordering::Relaxed);
+        rt.frames.store(288, Ordering::Relaxed);
+        rt.presented.store(288, Ordering::Relaxed);
+        rt.record_gpu_decode_ms(0.42);
+        rt.record_gpu_encode_ms(0.42);
+        let text = performance_bar(&rt.active_profile(), &rt.snapshot(), &before, 2.0);
+        assert!(text.contains("144.0 fps"));
+        assert!(text.contains("1.00 Gbps"));
+        assert!(text.contains("GPU P99 0.42 ms"));
+        assert!(text.contains("P99 — ms"));
+    }
+
+    #[test]
     fn take_wait_wakes_immediately_on_publish_and_quit() {
         let rt = Runtime::new(true);
         let producer = rt.clone();
@@ -2221,6 +2392,7 @@ mod tests {
         assert_eq!(zc.slice_mask, 0b0100);
         assert_eq!(zc.backing.as_ref().as_ref()[0], 0x22);
 
+        use stream_protocol::{InputEvent, MouseInputPayload};
         let mouse = MouseInputPayload {
             seq: 9,
             kind: stream_protocol::MouseEventKind::Move,
@@ -2231,9 +2403,9 @@ mod tests {
             wheel_x: 0,
             wheel_y: 0,
         };
-        let encoded_mouse = encode_mouse_input(7, mouse);
-        assert_eq!(decode_mouse_input(&encoded_mouse, 7), Some(mouse));
-        assert_eq!(decode_mouse_input(&encoded_mouse, 8), None);
+        let event = InputEvent::Mouse(mouse);
+        assert_eq!(InputEvent::decode(&event.encode(7), 7), Ok(event));
+        assert!(InputEvent::decode(&event.encode(7), 8).is_err());
 
         let hdr = encode_video_header(7, 42, 0, 0, 13, MAX_PAYLOAD, 1234, FLAG_RETRANSMISSION);
         let mut pkt = Vec::with_capacity(HEADER_LEN + MAX_PAYLOAD);

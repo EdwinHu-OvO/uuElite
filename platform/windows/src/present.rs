@@ -1,5 +1,8 @@
-use poc_session::{encode_mouse_input, Runtime, StreamProfile};
-use std::net::UdpSocket;
+use crate::{
+    keyboard::{self, Keyboard},
+    viewport::VideoSurface,
+};
+use poc_session::{input::InputSender, Runtime, StreamProfile};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
@@ -12,8 +15,9 @@ use std::{
 };
 use stream_codec::BLOCK_PIXELS;
 use stream_protocol::{
-    CodecMode, MouseButton, MouseEventKind, MouseInputPayload, MOUSE_MASK_BACK, MOUSE_MASK_FORWARD,
-    MOUSE_MASK_LEFT, MOUSE_MASK_MIDDLE, MOUSE_MASK_RIGHT,
+    CodecMode, InputEvent, KeyAction, KeyboardInputPayload, MouseButton, MouseEventKind,
+    MouseInputPayload, MOUSE_MASK_BACK, MOUSE_MASK_FORWARD, MOUSE_MASK_LEFT, MOUSE_MASK_MIDDLE,
+    MOUSE_MASK_RIGHT,
 };
 use windows::{
     core::{w, Interface, Result, BOOL, HRESULT},
@@ -24,13 +28,16 @@ use windows::{
             Direct3D12::*,
             Dxgi::{Common::*, *},
             Gdi::{
-                GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO,
-                MONITOR_DEFAULTTONEAREST,
+                GetMonitorInfoW, GetStockObject, MonitorFromWindow, ScreenToClient, BLACK_BRUSH,
+                HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST,
             },
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::*},
         UI::{
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            Input::KeyboardAndMouse::{
+                GetFocus, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_F11, VK_F4,
+                VK_PAUSE,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -38,6 +45,7 @@ use windows::{
 
 const WM_APP_DESTROY: u32 = WM_APP + 1;
 const RESIZE_TIMER_ID: usize = 1;
+const STATS_TIMER_ID: usize = 2;
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -50,42 +58,76 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 struct StreamWindowState {
+    sid: u32,
+    surface: VideoSurface,
+    keyboard: Keyboard,
     runtime: Arc<Runtime>,
     minimized: Arc<AtomicBool>,
     resizes: Arc<AtomicU32>,
     resize_stage: u32,
-    input_sock: Option<UdpSocket>,
+    input: Arc<InputSender>,
     mouse_seq: u32,
     buttons_mask: u8,
     last_norm: (u16, u16),
     fullscreen: bool,
+    stats_bar: HWND,
     saved_style: i32,
     saved_rect: RECT,
 }
 
 impl StreamWindowState {
-    unsafe fn client_norm(&self, hwnd: HWND, x: i32, y: i32) -> Option<(u16, u16)> {
-        let mut rect = RECT::default();
-        if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
-            return None;
+    unsafe fn update_stats(&self, hwnd: HWND) {
+        let stats = if self.runtime.show_stats.load(Ordering::Relaxed) {
+            self.runtime.performance.lock().unwrap().clone()
+        } else {
+            String::new()
+        };
+        unsafe {
+            let title = if stats.is_empty() {
+                "uuElite  ·  macOS  ·  F11 全屏".into()
+            } else {
+                format!("uuElite  ·  macOS  ·  {stats}")
+            };
+            let _ = SetWindowTextW(hwnd, &windows::core::HSTRING::from(title));
+            if self.stats_bar.0.is_null() {
+                return;
+            }
+            if self.fullscreen && !stats.is_empty() && !self.minimized.load(Ordering::Acquire) {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                let width = (r.right - r.left).min(880);
+                let _ = SetWindowTextW(self.stats_bar, &windows::core::HSTRING::from(stats));
+                let _ = SetWindowPos(
+                    self.stats_bar,
+                    Some(HWND_TOP),
+                    (r.left + r.right - width) / 2,
+                    r.top + 6,
+                    width,
+                    26,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            } else {
+                let _ = ShowWindow(self.stats_bar, SW_HIDE);
+            }
         }
-        let w = (rect.right - rect.left).max(1);
-        let h = (rect.bottom - rect.top).max(1);
-        let cx = x.clamp(0, w - 1) as u64;
-        let cy = y.clamp(0, h - 1) as u64;
-        let nx = if w <= 1 {
-            0
-        } else {
-            (cx * 65535 / (w - 1) as u64) as u16
-        };
-        let ny = if h <= 1 {
-            0
-        } else {
-            (cy * 65535 / (h - 1) as u64) as u16
-        };
-        Some((nx, ny))
     }
 
+    fn active(&self) -> bool {
+        self.runtime.input_session() == Some(self.sid)
+    }
+
+    fn release_input(&mut self) {
+        self.keyboard.blur();
+        if self.active() {
+            self.input.send(InputEvent::ReleaseAll);
+        }
+        if self.buttons_mask != 0 {
+            self.buttons_mask = 0;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
     fn send_mouse(
         &mut self,
         kind: MouseEventKind,
@@ -95,16 +137,7 @@ impl StreamWindowState {
         wheel_x: i16,
         wheel_y: i16,
     ) {
-        let Some(ref sock) = self.input_sock else {
-            return;
-        };
-        if !self.runtime.connected.load(Ordering::Relaxed)
-            || !self.runtime.enabled.load(Ordering::Relaxed)
-        {
-            return;
-        }
-        let sid = self.runtime.session.load(Ordering::Acquire);
-        if sid == 0 {
+        if !self.active() {
             return;
         }
         self.mouse_seq = self.mouse_seq.wrapping_add(1);
@@ -118,15 +151,32 @@ impl StreamWindowState {
             wheel_x,
             wheel_y,
         };
-        let pkt = encode_mouse_input(sid, payload);
-        let _ = sock.send(&pkt);
+        self.input.send(InputEvent::Mouse(payload));
     }
 
-    unsafe fn toggle_fullscreen(&mut self, hwnd: HWND) {
+    fn release_buttons(&mut self) {
+        let (x, y) = self.last_norm;
+        for (bit, button) in [
+            (MOUSE_MASK_LEFT, MouseButton::Left),
+            (MOUSE_MASK_RIGHT, MouseButton::Right),
+            (MOUSE_MASK_MIDDLE, MouseButton::Middle),
+            (MOUSE_MASK_BACK, MouseButton::Back),
+            (MOUSE_MASK_FORWARD, MouseButton::Forward),
+        ] {
+            if self.buttons_mask & bit != 0 {
+                self.buttons_mask &= !bit;
+                self.send_mouse(MouseEventKind::ButtonUp, button, x, y, 0, 0);
+            }
+        }
+    }
+
+    // Changing the frame synchronously dispatches WM_SIZE to the same state.
+    // Do not keep a mutable reference alive through SetWindowPos.
+    unsafe fn toggle_fullscreen(ptr: *mut Self, hwnd: HWND) {
         unsafe {
-            if !self.fullscreen {
-                self.saved_style = GetWindowLongW(hwnd, GWL_STYLE);
-                let _ = GetWindowRect(hwnd, &mut self.saved_rect);
+            if !(*ptr).fullscreen {
+                (*ptr).saved_style = GetWindowLongW(hwnd, GWL_STYLE);
+                let _ = GetWindowRect(hwnd, &mut (*ptr).saved_rect);
                 let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                 let mut info = MONITORINFO {
                     cbSize: size_of::<MONITORINFO>() as u32,
@@ -134,7 +184,8 @@ impl StreamWindowState {
                 };
                 if GetMonitorInfoW(mon, &mut info).as_bool() {
                     let r = info.rcMonitor;
-                    let style = (self.saved_style as u32) & !(WS_OVERLAPPEDWINDOW.0);
+                    let style = ((*ptr).saved_style as u32) & !(WS_OVERLAPPEDWINDOW.0);
+                    (*ptr).fullscreen = true;
                     SetWindowLongW(hwnd, GWL_STYLE, (style | WS_POPUP.0) as i32);
                     let _ = SetWindowPos(
                         hwnd,
@@ -145,11 +196,11 @@ impl StreamWindowState {
                         r.bottom - r.top,
                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
                     );
-                    self.fullscreen = true;
                 }
             } else {
-                SetWindowLongW(hwnd, GWL_STYLE, self.saved_style);
-                let r = self.saved_rect;
+                (*ptr).fullscreen = false;
+                SetWindowLongW(hwnd, GWL_STYLE, (*ptr).saved_style);
+                let r = (*ptr).saved_rect;
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -159,31 +210,34 @@ impl StreamWindowState {
                     r.bottom - r.top,
                     SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
                 );
-                self.fullscreen = false;
             }
+            (*ptr).update_stats(hwnd);
         }
     }
 }
 
-fn wparam_mouse_mask(wp: WPARAM) -> u8 {
-    let f = wp.0 as u32;
-    let mut m = 0u8;
-    if (f & 0x0001) != 0 {
-        m |= MOUSE_MASK_LEFT;
+fn keyboard_event(vk: u16, bits: u32, swap: bool, caps_lock: bool) -> Option<InputEvent> {
+    let mut scan_code = ((bits >> 16) & 0xff) as u16;
+    if vk == VK_PAUSE.0 {
+        scan_code = 0xe11d;
+    } else if !(1..=0x7f).contains(&scan_code) {
+        return None;
+    } else if bits & (1 << 24) != 0 && scan_code != 0x36 {
+        scan_code |= 0xe000;
     }
-    if (f & 0x0002) != 0 {
-        m |= MOUSE_MASK_RIGHT;
-    }
-    if (f & 0x0010) != 0 {
-        m |= MOUSE_MASK_MIDDLE;
-    }
-    if (f & 0x0020) != 0 {
-        m |= MOUSE_MASK_BACK;
-    }
-    if (f & 0x0040) != 0 {
-        m |= MOUSE_MASK_FORWARD;
-    }
-    m
+    scan_code = keyboard::mapped_scan(scan_code, swap);
+    let action = if bits & (1 << 31) != 0 {
+        KeyAction::Up
+    } else if bits & (1 << 30) != 0 {
+        KeyAction::Repeat
+    } else {
+        KeyAction::Down
+    };
+    Some(InputEvent::Keyboard(KeyboardInputPayload {
+        scan_code,
+        action,
+        caps_lock,
+    }))
 }
 
 fn lparam_xy(lp: LPARAM) -> (i32, i32) {
@@ -198,7 +252,7 @@ unsafe extern "system" fn stream_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         match msg {
             WM_CLOSE => {
                 if !ptr.is_null() {
-                    (*ptr).runtime.request_quit();
+                    (*ptr).runtime.set_enabled(false);
                 }
                 // Defer DestroyWindow until the D3D12 render thread drains the GPU and drops DXGI.
                 LRESULT(0)
@@ -210,7 +264,10 @@ unsafe extern "system" fn stream_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             WM_SETCURSOR => {
                 if !ptr.is_null() && (lp.0 & 0xffff) as u32 == HTCLIENT {
                     let st = &*ptr;
-                    if st.input_sock.is_some() && st.runtime.connected.load(Ordering::Relaxed) {
+                    if st.runtime.input_connected.load(Ordering::Acquire)
+                        && st.active()
+                        && st.surface.area.contains_cursor(hwnd)
+                    {
                         // macOS renders its native cursor into the stream; hide the duplicate local cursor.
                         SetCursor(None);
                         return LRESULT(1);
@@ -222,10 +279,8 @@ unsafe extern "system" fn stream_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     let (x, y) = lparam_xy(lp);
-                    if let Some((nx, ny)) = st.client_norm(hwnd, x, y) {
-                        let mask = wparam_mouse_mask(wp);
-                        if (nx, ny) != st.last_norm || mask != st.buttons_mask {
-                            st.buttons_mask = mask;
+                    if let Some((nx, ny)) = st.surface.area.normalized(x, y, st.buttons_mask != 0) {
+                        if (nx, ny) != st.last_norm {
                             st.last_norm = (nx, ny);
                             st.send_mouse(MouseEventKind::Move, MouseButton::None, nx, ny, 0, 0);
                         }
@@ -247,12 +302,14 @@ unsafe extern "system" fn stream_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                         },
                     };
                     if btn != MouseButton::None {
+                        let (x, y) = lparam_xy(lp);
+                        let Some((nx, ny)) = st.surface.area.normalized(x, y, false) else {
+                            return LRESULT(if msg == WM_XBUTTONDOWN { 1 } else { 0 });
+                        };
                         if st.buttons_mask == 0 {
                             SetCapture(hwnd);
                         }
                         st.buttons_mask |= bit;
-                        let (x, y) = lparam_xy(lp);
-                        let (nx, ny) = st.client_norm(hwnd, x, y).unwrap_or(st.last_norm);
                         st.last_norm = (nx, ny);
                         st.send_mouse(MouseEventKind::ButtonDown, btn, nx, ny, 0, 0);
                     }
@@ -272,10 +329,14 @@ unsafe extern "system" fn stream_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                             _ => (MouseButton::None, 0),
                         },
                     };
-                    if btn != MouseButton::None {
+                    if st.buttons_mask & bit != 0 {
                         st.buttons_mask &= !bit;
                         let (x, y) = lparam_xy(lp);
-                        let (nx, ny) = st.client_norm(hwnd, x, y).unwrap_or(st.last_norm);
+                        let (nx, ny) = st
+                            .surface
+                            .area
+                            .normalized(x, y, true)
+                            .unwrap_or(st.last_norm);
                         st.last_norm = (nx, ny);
                         st.send_mouse(MouseEventKind::ButtonUp, btn, nx, ny, 0, 0);
                         if st.buttons_mask == 0 {
@@ -291,10 +352,11 @@ unsafe extern "system" fn stream_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                     let delta = ((wp.0 >> 16) & 0xffff) as i16;
                     let (sx, sy) = lparam_xy(lp);
                     let mut pt = POINT { x: sx, y: sy };
-                    let (nx, ny) = if ScreenToClient(hwnd, &mut pt).as_bool() {
-                        st.client_norm(hwnd, pt.x, pt.y).unwrap_or(st.last_norm)
-                    } else {
-                        st.last_norm
+                    if !ScreenToClient(hwnd, &mut pt).as_bool() {
+                        return LRESULT(0);
+                    }
+                    let Some((nx, ny)) = st.surface.area.normalized(pt.x, pt.y, false) else {
+                        return LRESULT(0);
                     };
                     st.last_norm = (nx, ny);
                     let (wx, wy) = if msg == WM_MOUSEWHEEL {
@@ -306,16 +368,75 @@ unsafe extern "system" fn stream_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                 }
                 LRESULT(0)
             }
-            WM_CAPTURECHANGED | WM_KILLFOCUS => {
-                if !ptr.is_null() {
-                    (*ptr).buttons_mask = 0;
+            WM_CAPTURECHANGED => {
+                if !ptr.is_null() && (*ptr).buttons_mask != 0 {
+                    (*ptr).release_buttons();
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
-            WM_KEYDOWN if wp.0 == 0x7A => {
-                // F11 toggles borderless fullscreen for full-screen 4K144 evaluation.
+            WM_SETFOCUS => {
+                if !ptr.is_null() && !(*ptr).keyboard.focus(hwnd) {
+                    (*ptr)
+                        .runtime
+                        .warn("Raw Input 不可用，已使用普通窗口键盘消息");
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_KILLFOCUS => {
                 if !ptr.is_null() {
-                    (*ptr).toggle_fullscreen(hwnd);
+                    (*ptr).release_input();
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_INPUT => {
+                if !ptr.is_null()
+                    && wp.0 == RIM_INPUT as usize
+                    && GetFocus() == hwnd
+                    && GetForegroundWindow() == hwnd
+                    && (*ptr).runtime.active_session() == Some((*ptr).sid)
+                {
+                    let st = &mut *ptr;
+                    let swap = st.runtime.swap_ctrl_cmd.load(Ordering::Relaxed);
+                    match st.keyboard.read(lp, swap) {
+                        Some(keyboard::Command::Key(key)) if st.active() => {
+                            st.input.send(InputEvent::Keyboard(key));
+                        }
+                        Some(keyboard::Command::Fullscreen) => {
+                            StreamWindowState::toggle_fullscreen(ptr, hwnd)
+                        }
+                        Some(keyboard::Command::Close) => {
+                            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                        _ => {}
+                    }
+                }
+                // User32 owns the foreground raw input buffer.
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP if !ptr.is_null() => {
+                if (*ptr).keyboard.enabled() || GetFocus() != hwnd || GetForegroundWindow() != hwnd
+                {
+                    return LRESULT(0);
+                }
+                let vk = wp.0 as u16;
+                let bits = lp.0 as u32;
+                if vk == VK_F11.0 {
+                    if bits & (3 << 30) == 0 {
+                        StreamWindowState::toggle_fullscreen(ptr, hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                if vk == VK_F4.0 && bits & (1 << 29) != 0 {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                let st = &*ptr;
+                if !st.active() {
+                    return LRESULT(0);
+                }
+                let swap = st.runtime.swap_ctrl_cmd.load(Ordering::Relaxed);
+                let caps = GetKeyState(i32::from(VK_CAPITAL.0)) & 1 != 0;
+                if let Some(event) = keyboard_event(vk, bits, swap, caps) {
+                    st.input.send(event);
                 }
                 LRESULT(0)
             }
@@ -323,32 +444,57 @@ unsafe extern "system" fn stream_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                 if !ptr.is_null() {
                     let w = (lp.0 & 0xffff) as u32;
                     let h = ((lp.0 >> 16) & 0xffff) as u32;
-                    (*ptr).minimized.store(
-                        wp.0 as u32 == SIZE_MINIMIZED || w == 0 || h == 0,
-                        Ordering::Release,
-                    );
+                    let minimized = wp.0 as u32 == SIZE_MINIMIZED || w == 0 || h == 0;
+                    let st = &mut *ptr;
+                    st.minimized.store(minimized, Ordering::Release);
+                    if !minimized {
+                        if let Err(e) = st.surface.layout(hwnd) {
+                            st.runtime.warn(format!("调整视频显示区域失败 {e}"));
+                        }
+                    }
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
+            WM_DPICHANGED if !ptr.is_null() && !(*ptr).fullscreen && lp.0 != 0 => {
+                let r = *(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == STATS_TIMER_ID => {
+                if !ptr.is_null() {
+                    (*ptr).update_stats(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == RESIZE_TIMER_ID => {
                 if !ptr.is_null() {
-                    let state = &mut *ptr;
-                    if state.resize_stage == 0 {
+                    if (*ptr).resize_stage == 0 {
                         let _ = SetWindowPos(hwnd, None, 0, 0, 960, 600, SWP_NOMOVE | SWP_NOZORDER);
-                        state.resize_stage = 1;
-                        state.resizes.fetch_add(1, Ordering::Relaxed);
-                    } else if state.resize_stage == 1 {
+                        (*ptr).resize_stage = 1;
+                        (*ptr).resizes.fetch_add(1, Ordering::Relaxed);
+                    } else if (*ptr).resize_stage == 1 {
                         let _ =
                             SetWindowPos(hwnd, None, 0, 0, 1280, 720, SWP_NOMOVE | SWP_NOZORDER);
-                        state.resize_stage = 2;
-                        state.resizes.fetch_add(1, Ordering::Relaxed);
+                        (*ptr).resize_stage = 2;
+                        (*ptr).resizes.fetch_add(1, Ordering::Relaxed);
                         let _ = KillTimer(Some(hwnd), RESIZE_TIMER_ID);
                     }
                 }
                 LRESULT(0)
             }
             WM_DESTROY => {
-                PostQuitMessage(0);
+                if !ptr.is_null() {
+                    (*ptr).release_input();
+                    PostQuitMessage(0);
+                }
                 LRESULT(0)
             }
             WM_NCDESTROY => {
@@ -1039,7 +1185,7 @@ fn build_packed_decode_runs(
 }
 
 /// Decoupled Win32 message thread + 2-slot pipelined D3D12 presentation thread for P2/P4 live streaming.
-pub fn stream(runtime: Arc<Runtime>, input_sock: Option<UdpSocket>) -> Result<()> {
+pub fn stream(runtime: Arc<Runtime>, input: Arc<InputSender>, sid: u32) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
@@ -1047,6 +1193,7 @@ pub fn stream(runtime: Arc<Runtime>, input_sock: Option<UdpSocket>) -> Result<()
             hInstance: instance.into(),
             lpszClassName: w!("uuEliteStreamWindow"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         };
         if RegisterClassW(&class) == 0 {
@@ -1055,11 +1202,15 @@ pub fn stream(runtime: Arc<Runtime>, input_sock: Option<UdpSocket>) -> Result<()
                 return Err(err);
             }
         }
+        let profile = runtime.active_profile();
+        if runtime.active_session() != Some(sid) {
+            return Ok(());
+        }
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class.lpszClassName,
-            w!("uuElite D3D12 live stream (F11 fullscreen)"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            w!("uuElite  ·  macOS  ·  F11 全屏"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1280,
@@ -1069,18 +1220,53 @@ pub fn stream(runtime: Arc<Runtime>, input_sock: Option<UdpSocket>) -> Result<()
             Some(instance.into()),
             None,
         )?;
+        if !keyboard::detach_ime(hwnd) {
+            runtime.warn("未能解除视频窗口与本地输入法的关联");
+        }
+        let surface =
+            match VideoSurface::create(hwnd, instance.into(), (profile.width, profile.height)) {
+                Ok(surface) => surface,
+                Err(e) => {
+                    let _ = DestroyWindow(hwnd);
+                    return Err(e);
+                }
+            };
+        let surface_raw = surface.hwnd.0 as isize;
         let minimized = Arc::new(AtomicBool::new(false));
         let resizes = Arc::new(AtomicU32::new(0));
+        // Native, click-through owned popup. Keep the overlay out of the swap chain.
+        let stats_bar = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP | WINDOW_STYLE(0x201), // SS_CENTER | SS_CENTERIMAGE
+            0,
+            0,
+            0,
+            0,
+            Some(hwnd),
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .unwrap_or_default();
+        if !stats_bar.0.is_null() {
+            let _ = SetLayeredWindowAttributes(stats_bar, COLORREF(0), 218, LWA_ALPHA);
+        }
         let state = Box::new(StreamWindowState {
+            sid,
+            surface,
+            keyboard: Keyboard::default(),
             runtime: runtime.clone(),
             minimized: minimized.clone(),
             resizes: resizes.clone(),
             resize_stage: 0,
-            input_sock,
+            input,
             mouse_seq: 0,
             buttons_mask: 0,
             last_norm: (0, 0),
             fullscreen: false,
+            stats_bar,
             saved_style: 0,
             saved_rect: RECT::default(),
         });
@@ -1088,6 +1274,10 @@ pub fn stream(runtime: Arc<Runtime>, input_sock: Option<UdpSocket>) -> Result<()
         // A console-free launcher may pass SW_HIDE in STARTUPINFO. Explicitly show
         // the independent video window after creation.
         let _ = ShowWindow(hwnd, SW_SHOW);
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetTimer(Some(hwnd), STATS_TIMER_ID, 1000, None);
         if std::env::var("UUELITE_TEST_RESIZE").is_ok_and(|v| v == "1") {
             let _ = SetTimer(Some(hwnd), RESIZE_TIMER_ID, 5000, None);
         }
@@ -1102,10 +1292,15 @@ pub fn stream(runtime: Arc<Runtime>, input_sock: Option<UdpSocket>) -> Result<()
             };
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             let hwnd = HWND(hwnd_raw as *mut c_void);
-            let result = render_stream_frames(hwnd, &render_rt, &render_min, &render_resizes);
-            if result.is_err() {
-                render_rt.request_quit();
-            }
+            let surface = HWND(surface_raw as *mut c_void);
+            let result = render_stream_frames(
+                surface,
+                &render_rt,
+                &render_min,
+                &render_resizes,
+                sid,
+                &profile,
+            );
             // All DXGI/D3D12 objects have been drained and dropped; destroy HWND on its owning thread.
             let _ = PostMessageW(Some(hwnd), WM_APP_DESTROY, WPARAM(0), LPARAM(0));
             result
@@ -1113,7 +1308,12 @@ pub fn stream(runtime: Arc<Runtime>, input_sock: Option<UdpSocket>) -> Result<()
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
+            if !matches!(
+                msg.message,
+                WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+            ) {
+                let _ = TranslateMessage(&msg);
+            }
             DispatchMessageW(&msg);
         }
 
@@ -1132,67 +1332,22 @@ unsafe fn render_stream_frames(
     rt: &Arc<Runtime>,
     minimized: &Arc<AtomicBool>,
     resizes: &Arc<AtomicU32>,
+    sid: u32,
+    current_profile: &StreamProfile,
 ) -> Result<()> {
     unsafe {
-        let mut current_profile = rt.active_profile();
-        let mut gpu = StreamGpu::new(hwnd, &current_profile)?;
+        let mut gpu = StreamGpu::new(hwnd, current_profile)?;
         let mut frame = 0u64;
-        let mut displayed_session = 0u32;
-        let mut blank = false;
 
-        while !rt.quit.load(Ordering::Acquire) {
+        while rt.active_session() == Some(sid) {
             if minimized.load(Ordering::Acquire) {
                 rt.wait_wakeup(Duration::from_millis(10));
                 continue;
             }
-            let connected =
-                rt.connected.load(Ordering::Acquire) && rt.enabled.load(Ordering::Acquire);
-            let sid = if connected {
-                rt.session.load(Ordering::Acquire)
-            } else {
-                0
-            };
-            if !connected || sid != displayed_session {
-                if connected {
-                    let negotiated = rt.active_profile();
-                    if negotiated.codec != current_profile.codec
-                        || negotiated.width != current_profile.width
-                        || negotiated.height != current_profile.height
-                    {
-                        gpu.wait_idle()?;
-                        drop(gpu);
-                        current_profile = negotiated;
-                        gpu = StreamGpu::new(hwnd, &current_profile)?;
-                        blank = false;
-                    }
-                }
-                if blank && displayed_session == sid {
-                    rt.wait_wakeup(Duration::from_millis(5));
-                    continue;
-                }
-                let idx = gpu.swap.GetCurrentBackBufferIndex() as usize;
-                if let Some(gpu_ms) = gpu.wait_slot(idx)? {
-                    rt.record_gpu_decode_ms(gpu_ms);
-                }
-                {
-                    let slot = &gpu.slots[idx];
-                    // Zero-fill is black for both BGRA8 and Block12bppV1 (mode=0, C0=C1=black).
-                    std::slice::from_raw_parts_mut(slot.upload.mapped, slot.upload.size_bytes)
-                        .fill(0);
-                }
-                gpu.submit_and_present(idx, false, &[(0, gpu.height, 0)])?;
-                blank = true;
-                displayed_session = sid;
-                rt.cleared.fetch_add(1, Ordering::Relaxed);
-                frame += 1;
-                continue;
-            }
-            let Some(f) = rt.take_wait(Duration::from_millis(5)) else {
+
+            let Some(f) = rt.take_for_session(sid, Duration::from_millis(5)) else {
                 continue;
             };
-            let connected_now =
-                rt.connected.load(Ordering::Acquire) && rt.enabled.load(Ordering::Acquire);
-            let sid_now = rt.session.load(Ordering::Acquire);
             let full_mask = current_profile.full_slice_mask();
             let slice_mask = if f.slice_mask == 0 {
                 full_mask
@@ -1200,9 +1355,8 @@ unsafe fn render_stream_frames(
                 f.slice_mask & full_mask
             };
             let expected_bytes = current_profile.bytes_for_slice_mask(slice_mask);
-            if !connected_now
-                || f.session != sid_now
-                || sid_now != displayed_session
+            if rt.active_session() != Some(sid)
+                || f.session != sid
                 || slice_mask == 0
                 || f.bytes.len() != expected_bytes
             {
@@ -1218,7 +1372,7 @@ unsafe fn render_stream_frames(
                 let dest =
                     std::slice::from_raw_parts_mut(slot.upload.mapped, slot.upload.size_bytes);
                 dest[..expected_bytes].copy_from_slice(&f.bytes);
-                build_packed_decode_runs(&current_profile, slice_mask)
+                build_packed_decode_runs(current_profile, slice_mask)
             } else {
                 let slot = &gpu.slots[idx];
                 let dest =
@@ -1238,7 +1392,6 @@ unsafe fn render_stream_frames(
             rt.recycle(f.bytes);
             let (submitted, presented) = gpu.submit_and_present(idx, true, &runs[..run_count])?;
             rt.record_present(receive_at, submitted, presented);
-            blank = false;
             frame += 1;
         }
         gpu.wait_idle()?;
@@ -1253,7 +1406,6 @@ unsafe fn render_stream_frames(
                 "frames": frame,
             })
         );
-        rt.request_quit();
         Ok(())
     }
 }
@@ -1513,5 +1665,88 @@ unsafe fn probe(secs: u64) -> Result<()> {
             })
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires D3D12 hardware and a Windows desktop"]
+    fn hidden_swap_chain_keeps_the_stream_size() -> Result<()> {
+        unsafe {
+            let instance = GetModuleHandleW(None)?.into();
+            let parent = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                1280,
+                720,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            for profile in [
+                StreamProfile::p2_1080p60_raw(),
+                StreamProfile::p4_1080p60_12bpp(),
+            ] {
+                let mut surface =
+                    VideoSurface::create(parent, instance, (profile.width, profile.height))?;
+                let mut gpu = StreamGpu::new(surface.hwnd, &profile)?;
+                let (runs, count) = build_packed_decode_runs(&profile, profile.full_slice_mask());
+                for (w, h) in [(1280, 720), (1840, 640), (621, 940)] {
+                    SetWindowPos(parent, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE)?;
+                    surface.layout(parent)?;
+                    let idx = gpu.swap.GetCurrentBackBufferIndex() as usize;
+                    gpu.wait_slot(idx)?;
+                    let upload = &gpu.slots[idx].upload;
+                    ptr::write_bytes(upload.mapped, 0, upload.size_bytes);
+                    gpu.submit_and_present(idx, true, &runs[..count])?;
+                    let desc = gpu.swap.GetDesc1()?;
+                    assert_eq!((desc.Width, desc.Height), (1920, 1080));
+                    assert!(!IsWindowVisible(parent).as_bool());
+                }
+                drop(gpu);
+                DestroyWindow(surface.hwnd)?;
+            }
+            DestroyWindow(parent)
+        }
+    }
+
+    #[test]
+    fn windows_scancodes_preserve_side_repeat_and_release() {
+        let key = |scan_code, action| {
+            Some(InputEvent::Keyboard(KeyboardInputPayload {
+                scan_code,
+                action,
+                caps_lock: true,
+            }))
+        };
+        assert_eq!(
+            keyboard_event(0, 0x001d0001, true, true),
+            key(0xe05b, KeyAction::Down)
+        );
+        assert_eq!(
+            keyboard_event(0, 0x011d0001, false, true),
+            key(0xe01d, KeyAction::Down)
+        );
+        assert_eq!(
+            keyboard_event(0, 0xc11d0001, true, true),
+            key(0xe05c, KeyAction::Up)
+        );
+        assert_eq!(
+            keyboard_event(0, 0x01360001, true, true),
+            key(0x36, KeyAction::Down)
+        );
+        assert_eq!(
+            keyboard_event(0, 0x401e0001, true, true),
+            key(0x1e, KeyAction::Repeat)
+        );
+        assert_eq!(keyboard_event(0, 0, true, true), None);
     }
 }

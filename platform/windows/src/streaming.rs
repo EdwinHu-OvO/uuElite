@@ -1,4 +1,4 @@
-use poc_session::{Runtime, Sockets, INPUT_PORT};
+use poc_session::{input::InputSender, Runtime, Sockets, INPUT_PORT};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::os::windows::io::AsRawSocket;
 use std::{
@@ -40,15 +40,8 @@ fn socket(bind: SocketAddr, peer: SocketAddr, video: bool) -> io::Result<UdpSock
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let peer = std::env::var("UUELITE_PEER").unwrap_or("169.254.161.184".into());
     let bind = std::env::var("UUELITE_BIND").unwrap_or("169.254.40.73".into());
-    let input_peer = peer.clone();
-    let input_bind = bind.clone();
-    let input_sock = UdpSocket::bind(format!("{input_bind}:0"))
-        .and_then(|s| {
-            s.connect(format!("{input_peer}:{INPUT_PORT}"))?;
-            s.set_nonblocking(true)?;
-            Ok(s)
-        })
-        .ok();
+    let input_peer: SocketAddr = format!("{peer}:{INPUT_PORT}").parse()?;
+    let input_bind: SocketAddr = format!("{bind}:0").parse()?;
     let make_sockets = move || -> io::Result<Sockets> {
         Ok(Sockets {
             video: socket(
@@ -63,24 +56,44 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?,
         })
     };
-    let sockets = make_sockets()?;
     let rt = Runtime::new(std::env::var_os("UUELITE_AUTOSTART").is_some());
+    let (input, input_thread) = InputSender::spawn(rt.clone(), move || {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        socket.bind(&input_bind.into())?;
+        socket.connect_timeout(&input_peer.into(), Duration::from_millis(300))?;
+        Ok(socket.into())
+    })?;
     let drop_rate = std::env::var("UUELITE_DROP_PERMILLE")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let audio_rt = rt.clone();
+    let audio = std::thread::Builder::new()
+        .name("wasapi-rx".into())
+        .spawn(move || super::audio::run(audio_rt, input_bind.ip(), input_peer.ip()));
+    if let Err(e) = &audio {
+        rt.audio.status(0, 0, &e.to_string());
+    }
     let net_rt = rt.clone();
     let network = std::thread::spawn(move || {
         use windows_sys::Win32::System::Threading::*;
         if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } == 0 {
             net_rt.fail(io::Error::last_os_error());
         }
-        let mut sockets = Some(sockets);
         while !net_rt.quit.load(Ordering::Relaxed) {
-            let result = sockets
-                .take()
-                .map_or_else(&make_sockets, Ok)
-                .and_then(|s| poc_session::receiver(net_rt.clone(), s, drop_rate));
+            if !net_rt.enabled.load(Ordering::Acquire) {
+                net_rt.wait_wakeup(Duration::from_millis(200));
+                continue;
+            }
+            let sockets = match make_sockets() {
+                Ok(s) => s,
+                Err(e) => {
+                    net_rt.fail(format!("无法打开网桥，请检查本机地址和端口 · {e}"));
+                    net_rt.set_enabled(false);
+                    continue;
+                }
+            };
+            let result = poc_session::receiver(net_rt.clone(), sockets, drop_rate);
             use windows_sys::Win32::Networking::WinSock::{
                 WSAEADDRNOTAVAIL, WSAEHOSTUNREACH, WSAEINVAL, WSAENETDOWN, WSAENETRESET,
                 WSAENETUNREACH, WSAENOBUFS,
@@ -109,8 +122,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => {
                     net_rt.clear();
                     net_rt.fail(e);
-                    net_rt.request_quit();
-                    break;
+                    net_rt.set_enabled(false);
                 }
             }
         }
@@ -118,10 +130,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let render_rt = rt.clone();
     let render = std::thread::spawn(move || {
-        if let Err(e) = super::present::stream(render_rt.clone(), input_sock) {
-            render_rt.fail(e);
+        if !super::keyboard::disable_local_ime() {
+            render_rt.warn("视频窗口未能禁用本地输入法");
         }
-        render_rt.request_quit();
+        while !render_rt.quit.load(Ordering::Acquire) {
+            let Some(sid) = render_rt.active_session() else {
+                render_rt.wait_wakeup(Duration::from_millis(100));
+                continue;
+            };
+            if let Err(e) = super::present::stream(render_rt.clone(), input.clone(), sid) {
+                render_rt.fail(e);
+                render_rt.set_enabled(false);
+            }
+        }
         render_rt.workers.fetch_sub(1, Ordering::Relaxed);
     });
     let seconds = std::env::var("UUELITE_SECONDS")
@@ -129,11 +150,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let report = poc_session::reporter(rt.clone(), seconds);
-    poc_control::run_stream(
+    poc_control::run_stream_with_audio_permission(
         rt.clone(),
-        "Windows receiver · separate D3D12 video window".into(),
+        "Windows · D3D12 / DXGI 独立视频窗口".into(),
+        super::firewall::request,
     );
     rt.request_quit();
+    if let Ok(worker) = audio {
+        let _ = worker.join();
+    }
+    input_thread.join().map_err(|_| "input sender panicked")?;
     network.join().map_err(|_| "receiver panicked")?;
     render.join().map_err(|_| "renderer panicked")?;
     report.join().map_err(|_| "reporter panicked")?;

@@ -8,4 +8,5 @@
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSAudioCaptureUsageDescription</key><string>将 Mac 系统声音通过直连网桥发送到已连接的 Windows 电脑。</string>
 </dict></plist>
