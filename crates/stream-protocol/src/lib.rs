@@ -2,6 +2,9 @@
 
 use core::convert::TryFrom;
 
+pub mod audio;
+pub mod display;
+
 pub const MAGIC: [u8; 4] = *b"UUE1";
 pub const VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 32;
@@ -11,6 +14,7 @@ pub const HELLO_LEN: usize = 22;
 pub const NACK_LEN: usize = 16;
 pub const FRAME_META_LEN: usize = 8;
 pub const MOUSE_INPUT_LEN: usize = 16;
+pub const INPUT_FRAME_LEN: usize = HEADER_LEN + MOUSE_INPUT_LEN;
 pub const FLAG_RETRANSMISSION: u16 = 1 << 0;
 pub const FLAG_PARTIAL_FRAME: u16 = 1 << 1;
 pub const HELLO_FLAG_NACK: u8 = 1 << 0;
@@ -28,6 +32,12 @@ pub enum MessageType {
     Goodbye = 7,
     FrameMeta = 8,
     MouseInput = 9,
+    KeyboardInput = 10,
+    InputHeartbeat = 11,
+    ReleaseAll = 12,
+    AudioPcm = 13,
+    DisplayInfo = 14,
+    VideoRequest = 15,
 }
 
 impl TryFrom<u8> for MessageType {
@@ -44,6 +54,12 @@ impl TryFrom<u8> for MessageType {
             7 => Ok(Self::Goodbye),
             8 => Ok(Self::FrameMeta),
             9 => Ok(Self::MouseInput),
+            10 => Ok(Self::KeyboardInput),
+            11 => Ok(Self::InputHeartbeat),
+            12 => Ok(Self::ReleaseAll),
+            13 => Ok(Self::AudioPcm),
+            14 => Ok(Self::DisplayInfo),
+            15 => Ok(Self::VideoRequest),
             _ => Err(DecodeError::UnknownMessageType(value)),
         }
     }
@@ -468,7 +484,106 @@ impl MouseInputPayload {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeyAction {
+    Down = 1,
+    Up = 2,
+    Repeat = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyboardInputPayload {
+    pub scan_code: u16,
+    pub action: KeyAction,
+    pub caps_lock: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    Mouse(MouseInputPayload),
+    Keyboard(KeyboardInputPayload),
+    Heartbeat,
+    ReleaseAll,
+}
+
+impl InputEvent {
+    fn header(kind: MessageType, session: u32) -> PacketHeader {
+        let mut header = PacketHeader::new(kind, INPUT_FRAME_LEN - HEADER_LEN).unwrap();
+        header.session_id = session;
+        header.config_epoch = 1;
+        header
+    }
+
+    pub fn encode(self, session: u32) -> [u8; INPUT_FRAME_LEN] {
+        let mut frame = [0; INPUT_FRAME_LEN];
+        let payload = &mut frame[HEADER_LEN..];
+        let kind = match self {
+            Self::Mouse(mouse) => {
+                mouse.encode(payload).unwrap();
+                MessageType::MouseInput
+            }
+            Self::Keyboard(key) => {
+                payload[..2].copy_from_slice(&key.scan_code.to_be_bytes());
+                payload[2] = key.action as u8;
+                payload[3] = u8::from(key.caps_lock);
+                MessageType::KeyboardInput
+            }
+            Self::Heartbeat => MessageType::InputHeartbeat,
+            Self::ReleaseAll => MessageType::ReleaseAll,
+        };
+        Self::header(kind, session).encode(&mut frame).unwrap();
+        frame
+    }
+
+    pub fn decode(frame: &[u8], session: u32) -> Result<Self, DecodeError> {
+        let PacketRef { header, payload } = PacketRef::decode(frame)?;
+        if session == 0 || header != Self::header(header.msg_type, session) {
+            return Err(DecodeError::InvalidInput);
+        }
+        match header.msg_type {
+            MessageType::MouseInput => {
+                let mouse = MouseInputPayload::decode(payload)?;
+                let is_button = matches!(
+                    mouse.kind,
+                    MouseEventKind::ButtonDown | MouseEventKind::ButtonUp
+                );
+                if mouse.buttons_mask & !0x1f != 0
+                    || is_button == (mouse.button == MouseButton::None)
+                {
+                    return Err(DecodeError::InvalidInput);
+                }
+                Ok(Self::Mouse(mouse))
+            }
+            MessageType::KeyboardInput => {
+                let scan_code = u16::from_be_bytes([payload[0], payload[1]]);
+                if !matches!(scan_code, 1..=0x7f | 0xe001..=0xe07f | 0xe11d)
+                    || payload[3] > 1
+                    || payload[4..].iter().any(|&v| v != 0)
+                {
+                    return Err(DecodeError::InvalidInput);
+                }
+                let action = match payload[2] {
+                    1 => KeyAction::Down,
+                    2 => KeyAction::Up,
+                    3 => KeyAction::Repeat,
+                    _ => return Err(DecodeError::InvalidInput),
+                };
+                Ok(Self::Keyboard(KeyboardInputPayload {
+                    scan_code,
+                    action,
+                    caps_lock: payload[3] == 1,
+                }))
+            }
+            MessageType::InputHeartbeat if payload.iter().all(|&v| v == 0) => Ok(Self::Heartbeat),
+            MessageType::ReleaseAll if payload.iter().all(|&v| v == 0) => Ok(Self::ReleaseAll),
+            _ => Err(DecodeError::InvalidInput),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeError {
+    InvalidAudio,
     BufferTooSmall,
     PayloadTooLarge,
     InvalidSlicePacketCount,
@@ -477,6 +592,8 @@ pub enum EncodeError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
+    InvalidAudio,
+    InvalidInput,
     TruncatedHeader,
     InvalidMagic,
     UnsupportedVersion(u8),
@@ -493,6 +610,35 @@ pub enum DecodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_input_wire_and_validation() {
+        let key = InputEvent::Keyboard(KeyboardInputPayload {
+            scan_code: 0xe01d,
+            action: KeyAction::Repeat,
+            caps_lock: true,
+        });
+        let frame = key.encode(0x12345678);
+        assert_eq!(
+            &frame[..16],
+            b"UUE1\x01\x0a\0\0\x12\x34\x56\x78\0\x01\0\x10"
+        );
+        assert_eq!(&frame[32..36], &[0xe0, 0x1d, 3, 1]);
+        for event in [key, InputEvent::Heartbeat, InputEvent::ReleaseAll] {
+            let bytes = event.encode(42);
+            assert_eq!(InputEvent::decode(&bytes, 42), Ok(event));
+            assert!(InputEvent::decode(&bytes, 41).is_err());
+            assert!(InputEvent::decode(&event.encode(0), 0).is_err());
+            for len in 0..bytes.len() {
+                assert!(InputEvent::decode(&bytes[..len], 42).is_err());
+            }
+            for index in [4, 5, 7, 13, 15, 21, 23, 32, 34, 35, 47] {
+                let mut bad = bytes;
+                bad[index] = 0xff;
+                assert!(InputEvent::decode(&bad, 42).is_err());
+            }
+        }
+    }
 
     #[test]
     fn header_round_trip() {

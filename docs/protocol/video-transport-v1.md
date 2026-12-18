@@ -34,7 +34,10 @@
 
 ## 消息类型
 
+控制通道扩展 `14 DisplayInfo` 与 `15 VideoRequest` 的字段、档位约束和兼容策略见[串流分辨率与动态换档](../records/2026-12-18-stream-resolution.md)。
 `1 Hello`、`2 HelloAck`、`3 VideoData`、`4 VideoParity`、`5 Nack`、`6 Heartbeat`、`7 Goodbye`。`VideoParity` 的 XOR 语义保留在协议中，但 P0 默认关闭。
+
+后续扩展中，`8 FrameMeta` 用于视频局部更新。类型 9–12 属于 [TCP 键鼠通道](interaction.md)，`13 AudioPcm` 属于[独立音频 UDP 端口](audio-v1.md)。视频接收器不处理这些键鼠或音频包。
 
 `Hello` 和 `HelloAck` 使用相同的固定 22 字节载荷。载荷字段依次为：`protocol_version:u8`、`codec:u8`、`pixel_format:u8`、`flags:u8`、`width:u16`、`height:u16`、`fps_num:u16`、`fps_den:u16`、`slice_width:u16`、`slice_height:u16`、`max_udp_payload:u16`、`max_catchup_us:u16`、`reserved:u16`。所有整数均为 Big-Endian，`reserved` 必须为 0。
 
