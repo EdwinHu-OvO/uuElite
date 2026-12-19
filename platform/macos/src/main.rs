@@ -11,6 +11,8 @@ mod input;
 #[cfg(target_os = "macos")]
 mod keymap;
 #[cfg(target_os = "macos")]
+mod ncm;
+#[cfg(target_os = "macos")]
 mod streaming;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -9,6 +9,8 @@ mod firewall;
 #[cfg(windows)]
 mod keyboard;
 #[cfg(windows)]
+mod ncm;
+#[cfg(windows)]
 mod present;
 #[cfg(windows)]
 mod streaming;

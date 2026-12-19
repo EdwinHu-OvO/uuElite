@@ -1392,6 +1392,7 @@ unsafe fn render_stream_frames(
             rt.recycle(f.bytes);
             let (submitted, presented) = gpu.submit_and_present(idx, true, &runs[..run_count])?;
             rt.record_present(receive_at, submitted, presented);
+            rt.trace("present", f.id.into(), presented);
             frame += 1;
         }
         gpu.wait_idle()?;
