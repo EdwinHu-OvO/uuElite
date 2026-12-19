@@ -1,0 +1,9 @@
+found usb\composite / Composite.Dev
+found usb\ms_comp_winusb / WINUSB
+preflight OK
+driver selected reboot=0
+WinUSB test window
+remove temporary interface GUID=0
+found usb\composite / Composite.Dev
+driver selected reboot=0
+restored usbccgp

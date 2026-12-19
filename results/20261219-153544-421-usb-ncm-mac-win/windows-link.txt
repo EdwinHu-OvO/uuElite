@@ -1,0 +1,11 @@
+Microsoft Windows 11 专业版 10.0.26300
+AMD Ryzen 9 9900X 12-Core Processor
+ROG CROSSHAIR X670E GENE
+10.0.26100.10248 (WinBuild.160101.0800)
+2026-12-19T15:37:57.3475769+08:00
+Port=1 VID:PID=05AC:1905 DeviceAddress=13 Configuration=1 Speed=2 UsbHighSpeed=true bcdUSB=0320 OpenPipes=2
+EX_V2 OperatingAtSuperSpeedOrHigher=1 OperatingAtSuperSpeedPlusOrHigher=1 Flags=0xF
+
+Status Class     FriendlyName      Problem Service
+------ -----     ------------      ------- -------
+OK     USBDevice Mac          CM_PROB_NONE WINUSB

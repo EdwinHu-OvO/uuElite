@@ -1,0 +1,23 @@
+2026-12-19 15:36:12 +0800
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+Mac16,12
+Apple M4
++-o AppleT8132USBXDCI@0  <class AppleT8132USBXDCI, id 0x100000550, registered, matched, active, busy 0 (28 ms), retain 31>
+      "ConfigurationType" = "ncmAuxBringup"
+      "CurrentState" = {"DeviceAddress"=13,"DeviceState"="Configured","DefaultPreferredConfiguration"=1,"ConnectionSpeed"=4,"SoftwareLinkState"="L0 (Normal)","HardwareLinkState"="U0","OnBus"=Yes,"PreferredConfiguration"=1,"DSTS"=245661,"ConnectionSpeedDescription"="Super Speed Plus (10 Gbps)","SelectedConfiguration"=1}
+  |   "HostAttached" = 1
+  |   "IOLinkSpeed" = 100000000
+  +-o en3  <class IOEthernetInterface, id 0x10000094f, registered, matched, active, busy 0 (15 ms), retain 11>
+  |   "HostAttached" = 0
+  |   "IOLinkSpeed" = 0
+  +-o anpi0  <class AppleUSBDeviceNCMPrivateEthernetInterface, id 0x100000962, registered, matched, active, busy 0 (8 ms), retain 11>
+en3: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500 index 6
+	media: 100baseTX <full-duplex>
+	status: active
+	max mtu: 16000
+	link rate: 100.00 Mbps
+  interface: en5
+en3        1500  <Link#6>         0     0          0  1130110     0 7660110736     0   4
+f3e45f51568eee03c7c00ba0e6b70bc5e9b2edc78cb1d1ed0f88fdf05036cb9c

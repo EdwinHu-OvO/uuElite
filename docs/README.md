@@ -19,6 +19,7 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 
 ## 过程记录
 
+- [USB NCM 单向吞吐实测（2026-12-19）](records/2026-12-19-usb-ncm-throughput.md) 记录 Mac 设备模式、Windows WinUSB 接收、两轮 30 秒无丢帧结果和不限速丢帧情况。
 - [Windows 视频等比呈现和前台键盘（2026-12-18）](records/2026-12-18-video-viewport-raw-keyboard.md) 记录黑边坐标、Raw Input 与系统快捷键边界。
 - [串流分辨率与动态换档（2026-12-18）](records/2026-12-18-stream-resolution.md) 记录原生尺寸、档位上限、兼容性及双端换档流程。
 - [Windows 音频端口授权（2026-12-18）](records/2026-12-18-audio-firewall.md) 记录 UDP 47003 无包排查、UAC 请求及规则作用范围。

@@ -1,0 +1,49 @@
+2026-12-19T15:35:57.7208728+08:00
+request=80 success=1 bytes=28 error=0
+maxIn=32764 maxOut=32764 formats=3
+request=84 success=1 bytes=0 error=0
+request=86 success=1 bytes=4 error=0
+request=43 success=1 bytes=0 error=0
+READY 0x81 31744 B reads
+progress blocks=9 bytes=2428 malformed=0 other=9
+progress blocks=15 bytes=5593 malformed=0 other=15
+progress blocks=57001 bytes=101196253 malformed=0 other=17
+progress blocks=133156 bytes=228482021 malformed=0 other=18
+progress blocks=210737 bytes=355801069 malformed=0 other=22
+progress blocks=288502 bytes=483076553 malformed=0 other=22
+progress blocks=344108 bytes=797126941 malformed=0 other=22
+progress blocks=419208 bytes=1300696685 malformed=0 other=23
+progress blocks=494442 bytes=1804300377 malformed=0 other=24
+progress blocks=567982 bytes=2307074433 malformed=0 other=25
+progress blocks=642774 bytes=2810822189 malformed=0 other=25
+progress blocks=697446 bytes=3283910713 malformed=0 other=25
+progress blocks=769203 bytes=4038241709 malformed=0 other=25
+progress blocks=840498 bytes=4787535465 malformed=0 other=26
+progress blocks=912185 bytes=5540591125 malformed=0 other=26
+progress blocks=983633 bytes=6294553065 malformed=0 other=26
+progress blocks=1035053 bytes=6871325369 malformed=0 other=26
+progress blocks=1099017 bytes=7811493445 malformed=0 other=29
+progress blocks=1163356 bytes=8751790049 malformed=0 other=32
+progress blocks=1227751 bytes=9691490625 malformed=0 other=40
+progress blocks=1292710 bytes=10630649329 malformed=0 other=51
+progress blocks=1349064 bytes=11442304169 malformed=0 other=53
+progress blocks=1394104 bytes=12294089693 malformed=0 other=55
+progress blocks=1447085 bytes=13261881545 malformed=0 other=59
+progress blocks=1499899 bytes=14232759281 malformed=0 other=59
+progress blocks=1550192 bytes=15199316741 malformed=0 other=60
+progress blocks=1605661 bytes=16165329369 malformed=0 other=64
+progress blocks=1658129 bytes=17136433385 malformed=0 other=64
+progress blocks=1711843 bytes=18104376517 malformed=0 other=64
+progress blocks=1768459 bytes=19067446665 malformed=0 other=64
+progress blocks=1824792 bytes=20028953521 malformed=0 other=64
+progress blocks=1878713 bytes=20999608041 malformed=0 other=64
+progress blocks=1883153 bytes=21084446973 malformed=0 other=66
+progress blocks=1883153 bytes=21084446973 malformed=0 other=66
+progress blocks=1883154 bytes=21084447345 malformed=0 other=67
+stream=11 length=1514 frames=330107 bytes=499781998 gaps=0 backwards=0 corrupt=0 rx_s=3.999756700
+stream=12 length=1514 frames=1649003 bytes=2496590542 gaps=0 backwards=0 corrupt=0 rx_s=4.999825400
+stream=13 length=1514 frames=2453778 bytes=3715019892 gaps=0 backwards=0 corrupt=0 rx_s=4.999874900
+stream=14 length=1514 frames=3073618 bytes=4653457652 gaps=0 backwards=0 corrupt=0 rx_s=4.999865000
+stream=15 length=1514 frames=6335035 bytes=9591242990 gaps=3088 backwards=0 corrupt=0 rx_s=9.999917600
+done blocks=1883154 bytes=21084447345 malformed=0 other=67
+alt0=1
