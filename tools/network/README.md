@@ -1,5 +1,68 @@
 # 网络与网桥工具
 
+## USB NCM 临时绑定
+
+单向探针和视频实验都需要 Windows 能通过 WinUSB 打开 Mac 的 USB 接口。仅在这台 Mac 作为唯一的 `05AC:1905` 复合设备接入时使用[临时绑定工具](ncm-winusb-binding.cpp)。该工具会暂时占用整台 Mac 的 USB 复合设备，期间其他 USB 功能不可用。先在 x64 Native Tools PowerShell 中从仓库根目录构建并做只读检查。
+
+```powershell
+$src = (Resolve-Path tools/network/ncm-winusb-binding.cpp).Path
+$work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("ncm-bind-" + [guid]::NewGuid()))
+$exe = Join-Path $work.FullName 'ncm-winusb-binding.exe'
+Push-Location $work.FullName
+try {
+    cl.exe /nologo /EHsc /std:c++17 /O2 /W4 /MT $src
+    if ($LASTEXITCODE -ne 0) { throw "编译失败" }
+    & $exe
+    if ($LASTEXITCODE -ne 0) { throw "不满足临时绑定条件" }
+} finally { Pop-Location }
+```
+
+准备好两端程序后，显式传入 `measure` 并确认 UAC。保持设备连接，不要强制终止工具。看到 `WinUSB test window` 后启动测试，最多有 5 分钟。
+
+```powershell
+$binding = Start-Process -FilePath $exe -ArgumentList 'measure' -WorkingDirectory $work.FullName -Verb RunAs -WindowStyle Hidden -PassThru
+$log = Join-Path $work.FullName 'binding.log'
+Get-Content $log
+```
+
+关闭两端程序后，在同一 PowerShell 提前结束绑定。工具收到标记或超时后会移除临时接口 GUID 并尝试恢复 `usbccgp`。确认日志中有 `remove temporary interface GUID=0` 和 `restored usbccgp`。若进程中断或恢复失败，需在设备管理器中检查该 Mac 的父设备并恢复 USB 复合设备驱动。
+
+```powershell
+New-Item -ItemType File -Path (Join-Path $work.FullName 'finish.flag')
+$binding.WaitForExit()
+Get-Content $log
+```
+
+## USB NCM 单向探针
+
+[Windows 接收器](windows-ncm-receiver.cpp)只读取 Apple `05AC:1905` 的第一组 NCM 数据，用于 [USB 单向实测](../../docs/records/2026-12-19-usb-ncm-throughput.md)。它要求该设备实例已临时绑定 WinUSB，并发布实验接口 GUID `{4FA0DD9A-072A-473A-9BE3-AD32931CE6ED}`。探针不负责更换驱动。默认 `usbccgp` 绑定下它会报告找不到实验设备。测量结束需恢复原绑定并移除临时 GUID。
+
+在 x64 Native Tools PowerShell 中从仓库根目录编译到临时目录，运行 45 秒。
+
+```powershell
+$src = (Resolve-Path tools/network/windows-ncm-receiver.cpp).Path
+$dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("ncm-" + [guid]::NewGuid()))
+Push-Location $dir.FullName
+try {
+    cl.exe /nologo /EHsc /std:c++17 /O2 /W4 /MT $src
+    if ($LASTEXITCODE -ne 0) { throw "接收器编译失败" }
+    .\windows-ncm-receiver.exe 45
+} finally { Pop-Location }
+```
+
+等接收器打印 `READY`，在 Mac 仓库根目录运行下列命令。先确认本机的 USB 设备端接口名，本次为 `en3`，需有 BPF 写权限。
+
+```sh
+work=$(mktemp -d)
+clang -O3 -Wall -Wextra tools/network/raw-ethernet-sender.c -lpcap -o "$work/tx"
+dev=en3
+src=$(ifconfig "$dev" | awk '/ether / {print $2; exit}')
+"$work/tx" --interface "$dev" --source "$src" --destination 02:55:55:45:4c:01 \
+  --frame-bytes 1514 --seconds 30 --gbps 7.5 --max-catchup-us 20 --stream-id 22
+```
+
+一次接收窗口内每轮使用不同的 `--stream-id`。接收器输出每个流的帧数、字节数、序列缺口、逆序或重复数、载荷校验错误数以及接收秒数。用发端 `frames` 与收端同流帧数核对首尾丢包。退出码 1 表示参数或设备错误，2 表示出现格式异常的 NTB，3 表示没有收到测试帧。退出码 0 仍需检查丢帧和校验统计。
+
 ## Thunderbolt 链路测速
 
 脚本：[Test-Thunderbolt.ps1](Test-Thunderbolt.ps1)
