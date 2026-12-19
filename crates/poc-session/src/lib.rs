@@ -24,6 +24,7 @@ use stream_protocol::{
 
 pub mod audio;
 pub mod input;
+pub mod ncm;
 pub mod video;
 pub const INPUT_PORT: u16 = 47002;
 
@@ -298,6 +299,10 @@ pub struct PacketSlice<'a> {
 /// macOS overrides with zero-copy `sendmsg_x` scatter-gather).
 pub trait VideoTransport: Send {
     fn send_batch(&mut self, packets: &[PacketSlice<'_>]) -> io::Result<usize>;
+    /// Optional transport-specific pacing target in decimal MB/s.
+    fn pacing_mbps(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Default safe `VideoTransport` backed by a connected `UdpSocket`.
@@ -384,6 +389,7 @@ fn distribution(mut v: Vec<f64>) -> serde_json::Value {
 }
 
 pub struct Runtime {
+    trace: Option<Mutex<BufWriter<File>>>,
     pub video_revision: AtomicU64,
     pub audio: audio::AudioState,
     pub show_stats: AtomicBool,
@@ -433,6 +439,12 @@ impl Runtime {
 
     pub fn new_with_profile(enabled: bool, initial_profile: StreamProfile) -> Arc<Self> {
         Arc::new(Self {
+            trace: std::env::var_os("UUELITE_TRACE").and_then(|path| {
+                File::create_new(path)
+                    .map(|file| Mutex::new(BufWriter::new(file)))
+                    .map_err(|e| eprintln!("trace_open_failed={e}"))
+                    .ok()
+            }),
             video_revision: AtomicU64::new(0),
             audio: audio::AudioState::default(),
             show_stats: AtomicBool::new(true),
@@ -734,6 +746,22 @@ impl Runtime {
         );
     }
 
+    /// Local monotonic time. No wall-clock synchronisation is assumed.
+    pub fn micros(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.start).as_micros() as u64
+    }
+
+    pub fn trace(&self, event: &str, value: u64, at: Instant) {
+        if let Some(log) = &self.trace {
+            let sid = self.session.load(Ordering::Relaxed);
+            let _ = writeln!(
+                log.lock().unwrap(),
+                "{event},{sid},{value},{}",
+                self.micros(at)
+            );
+        }
+    }
+
     pub fn record_gpu_encode_ms(&self, ms: f64) {
         sample(&mut self.latencies.lock().unwrap().gpu_encode, ms);
     }
@@ -941,7 +969,22 @@ fn transient(e: &io::Error) -> bool {
     )
 }
 
-fn send(socket: &UdpSocket, bytes: &[u8]) -> io::Result<usize> {
+/// One datagram per call. recv must be nonblocking, returning WouldBlock when empty.
+pub trait ControlTransport {
+    fn send(&self, bytes: &[u8]) -> io::Result<usize>;
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+impl ControlTransport for UdpSocket {
+    fn send(&self, bytes: &[u8]) -> io::Result<usize> {
+        UdpSocket::send(self, bytes)
+    }
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        UdpSocket::recv(self, buf)
+    }
+}
+
+fn send(socket: &impl ControlTransport, bytes: &[u8]) -> io::Result<usize> {
     match socket.send(bytes) {
         Err(e) if transient(&e) => Ok(0),
         result => result,
@@ -1126,9 +1169,17 @@ pub fn sender(runtime: Arc<Runtime>, sockets: Sockets) -> io::Result<()> {
 pub fn sender_with_transport<T: VideoTransport>(
     runtime: Arc<Runtime>,
     control: UdpSocket,
-    mut video: T,
+    video: T,
 ) -> io::Result<()> {
     control.set_nonblocking(true)?;
+    sender_with_link(runtime, control, video)
+}
+
+pub fn sender_with_link(
+    runtime: Arc<Runtime>,
+    control: impl ControlTransport,
+    mut video: impl VideoTransport,
+) -> io::Result<()> {
     let mut profile = runtime.active_profile();
     let tx_batch: usize = std::env::var("UUELITE_TX_BATCH")
         .ok()
@@ -1151,7 +1202,8 @@ pub fn sender_with_transport<T: VideoTransport>(
     let catchup_us = if tx_batch >= 8 { 100 } else { 20 };
     let pacing = std::env::var("UUELITE_PACING_MBPS")
         .ok()
-        .and_then(|v| v.parse::<u64>().ok());
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| video.pacing_mbps());
     let make_pacer = |p: &StreamProfile| {
         Pacer::new(
             pacing.unwrap_or(p.default_pacing_mbps).clamp(500, 2200) * 1_000_000,
@@ -1269,6 +1321,8 @@ pub fn sender_with_transport<T: VideoTransport>(
             fid = fid.wrapping_add(1);
             let now_us = start.elapsed().as_micros() as u64;
             let frame_at = zc.at;
+            runtime.trace("capture", fid.into(), frame_at);
+            runtime.trace("begin", fid.into(), Instant::now());
             let backing = zc.backing;
             zc_ring.insert(fid, now_us, slice_mask, backing.clone());
             if sent_masks.len() == stream_core::MAX_RETAINED_FRAMES {
@@ -1374,6 +1428,7 @@ pub fn sender_with_transport<T: VideoTransport>(
                 }
             }
             if !aborted && packets == expected_pkts {
+                runtime.trace("sent", fid.into(), Instant::now());
                 runtime.frames.fetch_add(1, Ordering::Relaxed);
                 sample(
                     &mut runtime.latencies.lock().unwrap().capture_send,
@@ -1513,7 +1568,7 @@ pub fn sender_with_transport<T: VideoTransport>(
 #[allow(clippy::too_many_arguments)]
 fn sender_control<T: VideoTransport>(
     rt: &Runtime,
-    control: &UdpSocket,
+    control: &impl ControlTransport,
     video: &mut T,
     b: &mut [u8],
     sid: u32,
@@ -1697,6 +1752,16 @@ fn sender_control<T: VideoTransport>(
 pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<()> {
     s.control.set_nonblocking(true)?;
     s.video.set_read_timeout(Some(Duration::from_millis(1)))?;
+    receiver_with_link(rt, s.control, |buf| s.video.recv(buf), drop_permille)
+}
+
+/// Receive one video datagram or periodically time out to poll session control.
+pub fn receiver_with_link(
+    rt: Arc<Runtime>,
+    link: impl ControlTransport,
+    mut video_recv: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    drop_permille: u64,
+) -> io::Result<()> {
     let mut sid = 0;
     let mut active_profile = rt.active_profile();
     let mut assembly: Option<Receiver> = None;
@@ -1715,7 +1780,7 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
         let enabled = rt.enabled.load(Ordering::Acquire);
         let next = rt.reconnect.load(Ordering::Relaxed);
         if sid != 0 && (!enabled || generation != next || now.duration_since(last) > TIMEOUT) {
-            let _ = s.control.send(&encode_empty(MessageType::Goodbye, sid));
+            let _ = link.send(&encode_empty(MessageType::Goodbye, sid));
             sid = 0;
             assembly = None;
             last_complete = None;
@@ -1724,9 +1789,9 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
         }
         generation = next;
         if !enabled {
-            let _ = s.video.recv(&mut buffer);
+            let _ = video_recv(&mut buffer);
             for _ in 0..16 {
-                if s.control.recv(&mut control).is_err() {
+                if link.recv(&mut control).is_err() {
                     break;
                 }
             }
@@ -1734,9 +1799,9 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
             continue;
         }
         if rt.blackout.load(Ordering::Relaxed) {
-            let _ = s.video.recv(&mut buffer);
+            let _ = video_recv(&mut buffer);
             for _ in 0..16 {
-                if s.control.recv(&mut control).is_err() {
+                if link.recv(&mut control).is_err() {
                     break;
                 }
             }
@@ -1745,7 +1810,7 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
         }
         if count.is_multiple_of(32) || sid == 0 {
             for _ in 0..16 {
-                let n = match s.control.recv(&mut control) {
+                let n = match link.recv(&mut control) {
                     Ok(n) => n,
                     Err(e) if transient(&e) => break,
                     Err(e) => return Err(e),
@@ -1785,7 +1850,7 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
                         }
                         last = now;
                         send(
-                            &s.control,
+                            &link,
                             &encode_hello_for(
                                 MessageType::HelloAck,
                                 sid,
@@ -1811,13 +1876,13 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
             }
         }
         if sid != 0 && now.duration_since(beat) > Duration::from_millis(250) {
-            let _ = s.control.send(&encode_empty(MessageType::Heartbeat, sid));
+            let _ = link.send(&encode_empty(MessageType::Heartbeat, sid));
             if let Some(target) = rt.peer_request() {
-                let _ = s.control.send(&target.encode(sid));
+                let _ = link.send(&target.encode(sid));
             }
             beat = now;
         }
-        let n = match s.video.recv(&mut buffer) {
+        let n = match video_recv(&mut buffer) {
             Ok(n) => n,
             Err(e) if transient(&e) => 0,
             Err(e) => return Err(e),
@@ -1841,6 +1906,12 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
                         random ^= random << 17;
                         rt.bytes.fetch_add(n as u64, Ordering::Relaxed);
                         if !is_meta {
+                            if packet.header.slice_id == 0
+                                && packet.header.pkt_idx == 0
+                                && packet.header.flags & FLAG_RETRANSMISSION == 0
+                            {
+                                rt.trace("first", packet.header.frame_id.into(), arrival);
+                            }
                             rt.packets.fetch_add(1, Ordering::Relaxed);
                         }
                         let drop_packet = !is_meta && (random % 1000 < drop_permille);
@@ -1857,6 +1928,7 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
                                     .is_none_or(|old| stream_core::is_newer(frame_id, old))
                             {
                                 last_complete = Some(frame_id);
+                                rt.trace("complete", frame_id.into(), Instant::now());
                                 rt.frames.fetch_add(1, Ordering::Relaxed);
                                 rt.publish(Frame {
                                     bytes: payload,
@@ -1874,7 +1946,7 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
             }
             if count.is_multiple_of(16) || n == 0 {
                 for nack in r.poll_nacks(arrival) {
-                    send(&s.control, &encode_nack(sid, nack))?;
+                    send(&link, &encode_nack(sid, nack))?;
                 }
                 r.expire(arrival);
                 let stats = r.stats();
@@ -1899,7 +1971,7 @@ pub fn receiver(rt: Arc<Runtime>, s: Sockets, drop_permille: u64) -> io::Result<
         }
     }
     if sid != 0 {
-        let _ = s.control.send(&encode_empty(MessageType::Goodbye, sid));
+        let _ = link.send(&encode_empty(MessageType::Goodbye, sid));
     }
     rt.clear();
     Ok(())
@@ -2061,6 +2133,9 @@ pub fn reporter(rt: Arc<Runtime>, seconds: u64) -> std::thread::JoinHandle<()> {
         while !rt.quit.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_secs(1));
             let snap = rt.snapshot();
+            if let Some(log) = &rt.trace {
+                let _ = log.lock().unwrap().flush();
+            }
             let now = Instant::now();
             let sid = snap["session"].as_u64().unwrap_or_default() as u32;
             if rt.active_session() == Some(sid) {
@@ -2126,6 +2201,9 @@ pub fn reporter(rt: Arc<Runtime>, seconds: u64) -> std::thread::JoinHandle<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
         let final_snap = rt.snapshot();
+        if let Some(log) = &rt.trace {
+            let _ = log.lock().unwrap().flush();
+        }
         let final_line = final_snap.to_string();
         println!("{final_line}");
         if let Some(ref mut l) = logger {
