@@ -19,7 +19,7 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 
 ## 过程记录
 
-- [USB NCM 视频传输实验（2026-12-19）](records/2026-12-19-usb-ncm-stream.md) 记录实验分片格式、平台接口和跨机计时口径。
+- [USB NCM 视频传输实验（2026-12-19）](records/2026-12-19-usb-ncm-stream.md) 记录实验分片格式、平台接口及 4K60 全帧实测。固定 60 秒呈现 59.58 fps，软件延迟 P50 为 27.83 ms，丢片率为 0.0688%。
 - [USB NCM 单向吞吐实测（2026-12-19）](records/2026-12-19-usb-ncm-throughput.md) 记录 Mac 设备模式、Windows WinUSB 接收、两轮 30 秒无丢帧结果和不限速丢帧情况。
 - [Windows 视频等比呈现和前台键盘（2026-12-18）](records/2026-12-18-video-viewport-raw-keyboard.md) 记录黑边坐标、Raw Input 与系统快捷键边界。
 - [串流分辨率与动态换档（2026-12-18）](records/2026-12-18-stream-resolution.md) 记录原生尺寸、档位上限、兼容性及双端换档流程。

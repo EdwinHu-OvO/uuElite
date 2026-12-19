@@ -1,0 +1,464 @@
+[
+  {
+    "name": "smoke",
+    "session": 1739233020,
+    "send_window_s": 8.292561,
+    "sent_fps": 33.645,
+    "complete_fps": 33.651,
+    "present_fps": 33.659,
+    "captured": 284,
+    "tx_replaced": 3,
+    "sent": 280,
+    "complete": 280,
+    "present": 280,
+    "sent_not_complete": 0,
+    "complete_not_present": 0,
+    "unfinished_at_exit": 1,
+    "expired": 1,
+    "injected": 0,
+    "fragments": 2410504,
+    "missing_fragments": 0,
+    "fragment_loss_pct": 0.0,
+    "fragment_sequence_gaps": 0,
+    "nacks": 1,
+    "requested": 1,
+    "retransmitted": 0,
+    "recovered": 0,
+    "errors": 0,
+    "callback_to_present_ms": {
+      "n": 280,
+      "p50": 23.8255,
+      "p95": 30.006,
+      "p99": 30.988,
+      "max": 55.2875
+    },
+    "clock_interval_half_width_ms": {
+      "n": 280,
+      "p50": 0.0815,
+      "p95": 0.1085,
+      "p99": 0.1085,
+      "max": 0.1135
+    },
+    "callback_to_tx_start_ms": {
+      "n": 281,
+      "p50": 7.825,
+      "p95": 13.881,
+      "p99": 14.567,
+      "max": 35.06
+    },
+    "tx_duration_ms": {
+      "n": 280,
+      "p50": 14.642,
+      "p95": 14.796,
+      "p99": 15.541,
+      "max": 17.691
+    },
+    "rx_first_to_complete_ms": {
+      "n": 280,
+      "p50": 15.072,
+      "p95": 15.281,
+      "p99": 15.875,
+      "max": 18.013
+    },
+    "rx_complete_to_present_ms": {
+      "n": 280,
+      "p50": 0.756,
+      "p95": 0.942,
+      "p99": 1.537,
+      "max": 2.823
+    },
+    "present_interval_ms": {
+      "n": 279,
+      "p50": 33.264,
+      "p95": 37.198,
+      "p99": 37.63,
+      "max": 43.38
+    }
+  },
+  {
+    "name": "rate144",
+    "session": 1800229384,
+    "send_window_s": 15.904243,
+    "sent_fps": 68.787,
+    "complete_fps": 68.791,
+    "present_fps": 69.011,
+    "captured": 2017,
+    "tx_replaced": 920,
+    "sent": 1095,
+    "complete": 1092,
+    "present": 1089,
+    "sent_not_complete": 3,
+    "complete_not_present": 3,
+    "unfinished_at_exit": 1,
+    "expired": 4,
+    "injected": 0,
+    "fragments": 9444580,
+    "missing_fragments": 8901,
+    "fragment_loss_pct": 0.0942445,
+    "fragment_sequence_gaps": 8901,
+    "nacks": 60,
+    "requested": 1010,
+    "retransmitted": 1004,
+    "recovered": 735,
+    "errors": 0,
+    "callback_to_present_ms": {
+      "n": 1089,
+      "p50": 25.948,
+      "p95": 30.1165,
+      "p99": 31.617,
+      "max": 67.845
+    },
+    "clock_interval_half_width_ms": {
+      "n": 1089,
+      "p50": 0.281,
+      "p95": 0.298,
+      "p99": 0.302,
+      "max": 0.302
+    },
+    "callback_to_tx_start_ms": {
+      "n": 1096,
+      "p50": 10.275,
+      "p95": 14.391,
+      "p99": 15.786,
+      "max": 21.808
+    },
+    "tx_duration_ms": {
+      "n": 1095,
+      "p50": 14.414,
+      "p95": 14.634,
+      "p99": 17.256,
+      "max": 57.622
+    },
+    "rx_first_to_complete_ms": {
+      "n": 1091,
+      "p50": 14.393,
+      "p95": 14.658,
+      "p99": 16.815,
+      "max": 57.663
+    },
+    "rx_complete_to_present_ms": {
+      "n": 1089,
+      "p50": 0.764,
+      "p95": 0.944,
+      "p99": 1.985,
+      "max": 16.215
+    },
+    "present_interval_ms": {
+      "n": 1088,
+      "p50": 14.421,
+      "p95": 14.834,
+      "p99": 16.3,
+      "max": 57.549
+    }
+  },
+  {
+    "name": "rate90",
+    "session": 2368123885,
+    "send_window_s": 13.875971,
+    "sent_fps": 64.068,
+    "complete_fps": 64.162,
+    "present_fps": 64.304,
+    "captured": 1171,
+    "tx_replaced": 275,
+    "sent": 890,
+    "complete": 888,
+    "present": 888,
+    "sent_not_complete": 2,
+    "complete_not_present": 0,
+    "unfinished_at_exit": 1,
+    "expired": 3,
+    "injected": 0,
+    "fragments": 7670116,
+    "missing_fragments": 2367,
+    "fragment_loss_pct": 0.03086,
+    "fragment_sequence_gaps": 2367,
+    "nacks": 28,
+    "requested": 337,
+    "retransmitted": 322,
+    "recovered": 156,
+    "errors": 0,
+    "callback_to_present_ms": {
+      "n": 888,
+      "p50": 31.336,
+      "p95": 37.387,
+      "p99": 38.4675,
+      "max": 86.2655
+    },
+    "clock_interval_half_width_ms": {
+      "n": 888,
+      "p50": 0.2335,
+      "p95": 0.2695,
+      "p99": 0.2695,
+      "max": 0.2695
+    },
+    "callback_to_tx_start_ms": {
+      "n": 891,
+      "p50": 14.569,
+      "p95": 20.665,
+      "p99": 21.827,
+      "max": 34.402
+    },
+    "tx_duration_ms": {
+      "n": 890,
+      "p50": 15.435,
+      "p95": 15.723,
+      "p99": 18.687,
+      "max": 37.229
+    },
+    "rx_first_to_complete_ms": {
+      "n": 888,
+      "p50": 15.418,
+      "p95": 15.804,
+      "p99": 18.162,
+      "max": 35.975
+    },
+    "rx_complete_to_present_ms": {
+      "n": 888,
+      "p50": 0.767,
+      "p95": 1.023,
+      "p99": 2.366,
+      "max": 31.203
+    },
+    "present_interval_ms": {
+      "n": 887,
+      "p50": 15.453,
+      "p95": 16.085,
+      "p99": 17.84,
+      "max": 65.843
+    }
+  },
+  {
+    "name": "full60",
+    "session": 3379379830,
+    "send_window_s": 37.950855,
+    "sent_fps": 59.63,
+    "complete_fps": 59.51,
+    "present_fps": 59.592,
+    "captured": 2280,
+    "tx_replaced": 14,
+    "sent": 2264,
+    "complete": 2259,
+    "present": 2254,
+    "sent_not_complete": 5,
+    "complete_not_present": 5,
+    "unfinished_at_exit": 1,
+    "expired": 6,
+    "injected": 0,
+    "fragments": 19511218,
+    "missing_fragments": 13936,
+    "fragment_loss_pct": 0.0714256,
+    "fragment_sequence_gaps": 13936,
+    "nacks": 86,
+    "requested": 1426,
+    "retransmitted": 1418,
+    "recovered": 900,
+    "errors": 0,
+    "callback_to_present_ms": {
+      "n": 2254,
+      "p50": 27.158,
+      "p95": 31.0575,
+      "p99": 36.518,
+      "max": 59.955
+    },
+    "clock_interval_half_width_ms": {
+      "n": 2254,
+      "p50": 0.076,
+      "p95": 0.2505,
+      "p99": 0.2545,
+      "max": 0.2735
+    },
+    "callback_to_tx_start_ms": {
+      "n": 2265,
+      "p50": 10.219,
+      "p95": 13.996,
+      "p99": 18.631,
+      "max": 39.262
+    },
+    "tx_duration_ms": {
+      "n": 2264,
+      "p50": 15.636,
+      "p95": 16.162,
+      "p99": 19.74,
+      "max": 47.504
+    },
+    "rx_first_to_complete_ms": {
+      "n": 2259,
+      "p50": 15.698,
+      "p95": 16.461,
+      "p99": 19.291,
+      "max": 47.572
+    },
+    "rx_complete_to_present_ms": {
+      "n": 2254,
+      "p50": 0.747,
+      "p95": 0.931,
+      "p99": 1.37,
+      "max": 13.754
+    },
+    "present_interval_ms": {
+      "n": 2253,
+      "p50": 15.735,
+      "p95": 21.129,
+      "p99": 24.421,
+      "max": 75.767
+    }
+  },
+  {
+    "name": "queue128",
+    "session": 294982840,
+    "send_window_s": 35.967945,
+    "sent_fps": 59.358,
+    "complete_fps": 59.289,
+    "present_fps": 59.397,
+    "captured": 2160,
+    "tx_replaced": 23,
+    "sent": 2136,
+    "complete": 2133,
+    "present": 2128,
+    "sent_not_complete": 3,
+    "complete_not_present": 5,
+    "unfinished_at_exit": 1,
+    "expired": 4,
+    "injected": 0,
+    "fragments": 18401776,
+    "missing_fragments": 13262,
+    "fragment_loss_pct": 0.0720691,
+    "fragment_sequence_gaps": 13262,
+    "nacks": 77,
+    "requested": 1274,
+    "retransmitted": 1260,
+    "recovered": 863,
+    "errors": 0,
+    "callback_to_present_ms": {
+      "n": 2128,
+      "p50": 24.856,
+      "p95": 32.7495,
+      "p99": 38.7275,
+      "max": 78.3585
+    },
+    "clock_interval_half_width_ms": {
+      "n": 2128,
+      "p50": 0.08,
+      "p95": 0.2655,
+      "p99": 0.266,
+      "max": 0.266
+    },
+    "callback_to_tx_start_ms": {
+      "n": 2137,
+      "p50": 7.845,
+      "p95": 14.317,
+      "p99": 19.404,
+      "max": 28.04
+    },
+    "tx_duration_ms": {
+      "n": 2136,
+      "p50": 15.611,
+      "p95": 17.116,
+      "p99": 20.928,
+      "max": 70.997
+    },
+    "rx_first_to_complete_ms": {
+      "n": 2133,
+      "p50": 15.72,
+      "p95": 17.15,
+      "p99": 20.969,
+      "max": 71.236
+    },
+    "rx_complete_to_present_ms": {
+      "n": 2128,
+      "p50": 0.768,
+      "p95": 0.964,
+      "p99": 1.272,
+      "max": 11.735
+    },
+    "present_interval_ms": {
+      "n": 2127,
+      "p50": 15.815,
+      "p95": 21.101,
+      "p99": 24.47,
+      "max": 78.888
+    }
+  },
+  {
+    "name": "steady60",
+    "session": 907440967,
+    "send_window_s": 64.9744,
+    "sent_fps": 59.5,
+    "complete_fps": 59.425,
+    "present_fps": 59.457,
+    "captured": 3901,
+    "tx_replaced": 33,
+    "sent": 3867,
+    "complete": 3862,
+    "present": 3854,
+    "sent_not_complete": 5,
+    "complete_not_present": 8,
+    "unfinished_at_exit": 1,
+    "expired": 6,
+    "injected": 0,
+    "fragments": 33310424,
+    "missing_fragments": 22932,
+    "fragment_loss_pct": 0.0688433,
+    "fragment_sequence_gaps": 22932,
+    "nacks": 115,
+    "requested": 1979,
+    "retransmitted": 1722,
+    "recovered": 800,
+    "errors": 0,
+    "callback_to_present_ms": {
+      "n": 3854,
+      "p50": 27.8255,
+      "p95": 31.527,
+      "p99": 37.928,
+      "max": 93.157
+    },
+    "clock_interval_half_width_ms": {
+      "n": 3854,
+      "p50": 0.0655,
+      "p95": 0.2825,
+      "p99": 0.2985,
+      "max": 0.299
+    },
+    "callback_to_tx_start_ms": {
+      "n": 3868,
+      "p50": 11.164,
+      "p95": 14.552,
+      "p99": 19.176,
+      "max": 26.966
+    },
+    "tx_duration_ms": {
+      "n": 3867,
+      "p50": 15.25,
+      "p95": 16.714,
+      "p99": 21.55,
+      "max": 77.862
+    },
+    "rx_first_to_complete_ms": {
+      "n": 3862,
+      "p50": 15.637,
+      "p95": 16.7,
+      "p99": 20.489,
+      "max": 75.88
+    },
+    "rx_complete_to_present_ms": {
+      "n": 3854,
+      "p50": 0.777,
+      "p95": 0.974,
+      "p99": 2.252,
+      "max": 16.035
+    },
+    "present_interval_ms": {
+      "n": 3853,
+      "p50": 16.215,
+      "p95": 20.403,
+      "p99": 22.591,
+      "max": 99.335
+    },
+    "present_60s": {
+      "frames": 3575,
+      "fps": 59.583,
+      "min_one_second": 48,
+      "max_one_second": 61
+    }
+  }
+]

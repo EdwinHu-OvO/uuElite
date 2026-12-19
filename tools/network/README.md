@@ -33,6 +33,37 @@ $binding.WaitForExit()
 Get-Content $log
 ```
 
+## USB NCM 串流复测
+
+在两端分别构建 release。Windows 运行 `cargo build --locked --release -p windows-present-probe`，Mac 运行 `cargo build --locked --release -p macos-capture-probe && bash tools/platform/Bundle-CaptureProbe.sh release`。Mac 需要屏幕录制和 BPF 读写权限，用 `ioreg -r -c AppleUSBDeviceNCM11Data -w0` 确认设备端接口名。以下命令使用本次的 `en3`。
+
+按上节临时绑定 WinUSB。先在 Windows 仓库根目录用新的 PowerShell 启动接收端。环境变量仅供本次测试，结束后关闭该终端。
+
+```powershell
+$out = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("ncm-stream-" + [guid]::NewGuid()))
+$env:UUELITE_LOG_DIR = $out.FullName
+$env:UUELITE_TRACE = Join-Path $out.FullName 'windows-trace.csv'
+$env:UUELITE_NCM = '1'
+$env:UUELITE_AUTOSTART = '1'
+$env:UUELITE_SECONDS = '80'
+Start-Process -FilePath .\target\release\windows-present-probe.exe -ArgumentList '--stream' -Wait
+```
+
+在 Mac 仓库根目录紧接着启动发送端。保留动画窗口可见。全帧模式从真实采集回调按档位采样，静止桌面可能不足 60 fps。实验只启用视频与会话控制。
+
+```sh
+out=$(mktemp -d)
+echo "$out"
+open -n -W --env UUELITE_NCM=en3 --env UUELITE_AUTOSTART=1 \
+  --env UUELITE_PROFILE=4k60-12bpp --env UUELITE_MIN_FRAME_FPS=144 \
+  --env UUELITE_FULL_FRAME=1 --env UUELITE_ANIMATE=1 --env UUELITE_SECONDS=65 \
+  --env UUELITE_PACING_MBPS=820 --env UUELITE_TX_BATCH=3 \
+  --env UUELITE_LOG_DIR="$out" --env UUELITE_TRACE="$out/mac-trace.csv" \
+  "./uuElite Capture Probe.app" --args --stream
+```
+
+两端退出后按上节恢复驱动。把两份 trace CSV 和两个会话 JSONL 放在同一个新目录中，用 `python tools/network/analyze-ncm-stream.py <目录>` 复算。每个目录要求两端各一次完整的 4K60 会话。已有数据见[实测记录](../../docs/records/2026-12-19-usb-ncm-stream.md)。
+
 ## USB NCM 单向探针
 
 [Windows 接收器](windows-ncm-receiver.cpp)只读取 Apple `05AC:1905` 的第一组 NCM 数据，用于 [USB 单向实测](../../docs/records/2026-12-19-usb-ncm-throughput.md)。它要求该设备实例已临时绑定 WinUSB，并发布实验接口 GUID `{4FA0DD9A-072A-473A-9BE3-AD32931CE6ED}`。探针不负责更换驱动。默认 `usbccgp` 绑定下它会报告找不到实验设备。测量结束需恢复原绑定并移除临时 GUID。
