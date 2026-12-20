@@ -19,6 +19,8 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 
 ## 过程记录
 
+- [USB NCM 巨帧复测（2026-12-20）](records/2026-12-20-usb-ncm-jumbo.md) 对比 MTU 1500 和 16000 的 4K60 实测结果。
+- [USB NCM 传输（2026-12-19）](records/2026-12-19-usb-ncm-stream.md) 记录以太网分片、控制包、USB 端点和计时边界。
 - [Windows 视频等比呈现和前台键盘（2026-12-18）](records/2026-12-18-video-viewport-raw-keyboard.md) 记录黑边坐标、Raw Input 与系统快捷键边界。
 - [串流分辨率与动态换档（2026-12-18）](records/2026-12-18-stream-resolution.md) 记录原生尺寸、档位上限、兼容性及双端换档流程。
 - [Windows 音频端口授权（2026-12-18）](records/2026-12-18-audio-firewall.md) 记录 UDP 47003 无包排查、UAC 请求及规则作用范围。

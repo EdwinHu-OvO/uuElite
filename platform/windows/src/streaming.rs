@@ -38,6 +38,7 @@ fn socket(bind: SocketAddr, peer: SocketAddr, video: bool) -> io::Result<UdpSock
     Ok(s.into())
 }
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let usb = std::env::var("UUELITE_NCM").is_ok_and(|v| v == "1");
     let peer = std::env::var("UUELITE_PEER").unwrap_or("169.254.161.184".into());
     let bind = std::env::var("UUELITE_BIND").unwrap_or("169.254.40.73".into());
     let input_peer: SocketAddr = format!("{peer}:{INPUT_PORT}").parse()?;
@@ -57,7 +58,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     let rt = Runtime::new(std::env::var_os("UUELITE_AUTOSTART").is_some());
+    if usb {
+        rt.input_permitted.store(false, Ordering::Release);
+    }
     let (input, input_thread) = InputSender::spawn(rt.clone(), move || {
+        if usb {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
         socket.bind(&input_bind.into())?;
         socket.connect_timeout(&input_peer.into(), Duration::from_millis(300))?;
@@ -70,7 +77,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let audio_rt = rt.clone();
     let audio = std::thread::Builder::new()
         .name("wasapi-rx".into())
-        .spawn(move || super::audio::run(audio_rt, input_bind.ip(), input_peer.ip()));
+        .spawn(move || {
+            if !usb {
+                super::audio::run(audio_rt, input_bind.ip(), input_peer.ip())
+            }
+        });
     if let Err(e) = &audio {
         rt.audio.status(0, 0, &e.to_string());
     }
@@ -85,15 +96,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 net_rt.wait_wakeup(Duration::from_millis(200));
                 continue;
             }
-            let sockets = match make_sockets() {
-                Ok(s) => s,
-                Err(e) => {
-                    net_rt.fail(format!("无法打开网桥，请检查本机地址和端口 · {e}"));
-                    net_rt.set_enabled(false);
-                    continue;
-                }
+            let result = if usb {
+                super::ncm::run(net_rt.clone(), drop_rate)
+            } else {
+                let sockets = match make_sockets() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        net_rt.fail(format!("无法打开网桥，请检查本机地址和端口 · {e}"));
+                        net_rt.set_enabled(false);
+                        continue;
+                    }
+                };
+                poc_session::receiver(net_rt.clone(), sockets, drop_rate)
             };
-            let result = poc_session::receiver(net_rt.clone(), sockets, drop_rate);
             use windows_sys::Win32::Networking::WinSock::{
                 WSAEADDRNOTAVAIL, WSAEHOSTUNREACH, WSAEINVAL, WSAENETDOWN, WSAENETRESET,
                 WSAENETUNREACH, WSAENOBUFS,
@@ -150,11 +165,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let report = poc_session::reporter(rt.clone(), seconds);
-    poc_control::run_stream_with_audio_permission(
-        rt.clone(),
-        "Windows · D3D12 / DXGI 独立视频窗口".into(),
-        super::firewall::request,
-    );
+    if usb {
+        poc_control::run_stream(rt.clone(), "Windows · USB NCM / D3D12 · 仅视频".into());
+    } else {
+        poc_control::run_stream_with_audio_permission(
+            rt.clone(),
+            "Windows · D3D12 / DXGI 独立视频窗口".into(),
+            super::firewall::request,
+        );
+    }
     rt.request_quit();
     if let Ok(worker) = audio {
         let _ = worker.join();

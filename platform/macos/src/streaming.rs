@@ -211,6 +211,8 @@ struct MetalSubmitState {
     full_frame_hold: u8,
     rolling_slice: u8,
     last_sid: u32,
+    sample_interval: Option<Duration>,
+    next_sample: Option<Instant>,
 }
 
 /// Coalesce set bits in `slice_mask` into contiguous `(row_start, row_count, block_base)` runs.
@@ -306,6 +308,19 @@ impl Capture {
             let Ok(mut st) = metal_mutex.lock() else {
                 return;
             };
+            // The full-frame NCM benchmark can receive display updates faster
+            // than the wire target. Sample before Metal, never fabricate frames.
+            if let Some(period) = st.sample_interval {
+                let due = st.next_sample.filter(|_| st.last_sid == sid).unwrap_or(at);
+                if at < due {
+                    return;
+                }
+                st.next_sample = Some(if at >= due + period {
+                    at + period
+                } else {
+                    due + period
+                });
+            }
             let full_mask = self.profile.full_slice_mask();
             let pending = self.rt.take_pending_dirty_mask() & full_mask;
             let initial_sync = st.last_sid != sid || pending == full_mask;
@@ -505,6 +520,10 @@ fn capture_loop(
             full_frame_hold: 0,
             rolling_slice: 0,
             last_sid: 0,
+            sample_interval: (force_full_env && std::env::var_os("UUELITE_NCM").is_some()).then(
+                || Duration::from_secs_f64(f64::from(profile.fps_den) / f64::from(profile.fps_num)),
+            ),
+            next_sample: None,
         }))
     } else {
         None
@@ -545,11 +564,14 @@ fn capture_loop(
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let ncm = std::env::var("UUELITE_NCM").ok();
+    let usb = ncm.is_some();
     let main_display = super::capture::main_display();
     let display = display_stream::display_info(main_display);
     let profile = std::env::var("UUELITE_PROFILE")
         .ok()
         .and_then(|s| StreamProfile::from_name(&s))
+        .or_else(|| usb.then(StreamProfile::p4_4k60_12bpp))
         .or_else(|| display.and_then(StreamProfile::default_for_display))
         .unwrap_or_else(StreamProfile::p4_4k144_12bpp);
     let peer = std::env::var("UUELITE_PEER").unwrap_or("169.254.40.73".into());
@@ -558,7 +580,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(info) = display {
         rt.set_local_display(info);
     }
-    let mtu_note = check_and_warn_mtu(&rt);
+    let mtu_note = if let Some(iface) = &ncm {
+        rt.input_permitted.store(false, Ordering::Release);
+        format!("USB NCM · {iface} · 仅视频")
+    } else {
+        check_and_warn_mtu(&rt)
+    };
     let input_bind = bind.parse()?;
     let input_peer = peer.parse()?;
     let make_sockets = move || -> io::Result<(UdpSocket, SendmsgXVideoTransport)> {
@@ -574,6 +601,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let input_rt = rt.clone();
     let input_thread = std::thread::spawn(move || {
+        if usb {
+            return;
+        }
         while !input_rt.quit.load(Ordering::Acquire) {
             match super::input::spawn_input_receiver(
                 input_rt.clone(),
@@ -592,7 +622,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let audio_rt = rt.clone();
     let audio = std::thread::Builder::new()
         .name("coreaudio-tx".into())
-        .spawn(move || super::audio::run(audio_rt, input_bind, input_peer));
+        .spawn(move || {
+            if !usb {
+                super::audio::run(audio_rt, input_bind, input_peer)
+            }
+        });
     if let Err(e) = &audio {
         rt.audio.status(0, 0, &e.to_string());
     }
@@ -608,15 +642,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 net_rt.set_enabled(false);
                 continue;
             }
-            let (control, video) = match make_sockets() {
-                Ok(s) => s,
-                Err(e) => {
-                    net_rt.fail(format!("无法打开网桥，请检查本机地址和端口 · {e}"));
-                    net_rt.set_enabled(false);
-                    continue;
-                }
+            let result = if let Some(name) = &ncm {
+                super::ncm::run(net_rt.clone(), name)
+            } else {
+                let (control, video) = match make_sockets() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        net_rt.fail(format!("无法打开网桥，请检查本机地址和端口 · {e}"));
+                        net_rt.set_enabled(false);
+                        continue;
+                    }
+                };
+                poc_session::sender_with_transport(net_rt.clone(), control, video)
             };
-            let result = poc_session::sender_with_transport(net_rt.clone(), control, video);
             match result {
                 Ok(()) => break,
                 Err(e)
@@ -635,7 +673,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     net_rt.clear();
                     net_rt.state("Reconnecting");
                     println!("network_retry={e}");
-                    let _ = check_and_warn_mtu(&net_rt);
+                    if !usb {
+                        let _ = check_and_warn_mtu(&net_rt);
+                    }
                     std::thread::sleep(Duration::from_millis(200));
                 }
                 Err(e) => {
