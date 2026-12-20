@@ -170,13 +170,14 @@ impl ControlTransport for Control {
 struct Video {
     file: File,
     addr: [u8; 6],
+    mtu: ncm::VideoMtu,
     seq: u32,
     rt: Arc<Runtime>,
 }
 impl VideoTransport for Video {
     fn send_batch(&mut self, packets: &[PacketSlice<'_>]) -> io::Result<usize> {
         for &packet in packets {
-            ncm::fragment(packet, self.addr, &mut self.seq, |frame| {
+            ncm::fragment(packet, self.addr, &mut self.seq, self.mtu, |frame| {
                 write_frame(&self.file, frame)
             })?;
         }
@@ -193,7 +194,7 @@ impl Drop for Video {
     }
 }
 
-fn address(name: &str) -> io::Result<[u8; 6]> {
+fn interface(name: &str) -> io::Result<([u8; 6], usize)> {
     let devices = Command::new("/usr/sbin/ioreg")
         .args(["-r", "-c", "AppleUSBDeviceNCM11Data", "-w0"])
         .output()?;
@@ -208,20 +209,32 @@ fn address(name: &str) -> io::Result<[u8; 6]> {
     }
     let info = Command::new("/sbin/ifconfig").arg(name).output()?;
     let text = String::from_utf8_lossy(&info.stdout);
+    let mtu = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_once(" mtu "))
+        .and_then(|(_, tail)| tail.split_whitespace().next()?.parse::<usize>().ok())
+        .ok_or_else(|| io::Error::other("missing USB NCM interface MTU"))?;
     let mac = text
         .lines()
         .find_map(|line| line.trim().strip_prefix("ether "))
         .ok_or_else(|| io::Error::other("missing MAC address"))?;
-    mac.trim()
+    let addr = mac
+        .trim()
         .split(':')
         .map(|v| u8::from_str_radix(v, 16).map_err(io::Error::other))
         .collect::<io::Result<Vec<_>>>()?
         .try_into()
-        .map_err(|_| io::ErrorKind::InvalidData.into())
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok((addr, mtu))
 }
 
 pub fn run(rt: Arc<Runtime>, name: &str) -> io::Result<()> {
-    let addr = address(name)?;
+    let (addr, interface_mtu) = interface(name)?;
+    let requested = std::env::var("UUELITE_NCM_MTU").ok();
+    let mtu = ncm::VideoMtu::select(interface_mtu, requested.as_deref())?;
+    rt.trace("interface_mtu", interface_mtu as u64, Instant::now());
+    rt.trace("video_mtu", mtu as u64, Instant::now());
     let (cap, file) = Capture::open(name)?;
     let ctrl = Control {
         cap,
@@ -232,6 +245,7 @@ pub fn run(rt: Arc<Runtime>, name: &str) -> io::Result<()> {
     let video = Video {
         file,
         addr,
+        mtu,
         seq: 0,
         rt: rt.clone(),
     };

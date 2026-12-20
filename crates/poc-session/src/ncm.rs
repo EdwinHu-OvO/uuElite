@@ -6,10 +6,39 @@ use std::io;
 pub const HOST: [u8; 6] = [2, 0x55, 0x55, 0x45, 0x4c, 1];
 pub const MAC_CONTROL: u8 = 2;
 pub const HOST_CONTROL: u8 = 3;
-pub const FRAME: usize = 1514;
 const HEADER: usize = 30;
-const CHUNK: usize = FRAME - HEADER;
+const CHUNK: usize = 1514 - HEADER;
 const MAX_CONTROL: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoMtu {
+    Standard = 1500,
+    Jumbo = 16000,
+}
+
+impl VideoMtu {
+    pub fn select(interface: usize, requested: Option<&str>) -> io::Result<Self> {
+        let mode = match requested {
+            Some("16000") => Self::Jumbo,
+            Some("1500") => Self::Standard,
+            None if interface >= Self::Jumbo as usize => Self::Jumbo,
+            None => Self::Standard,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "UUELITE_NCM_MTU must be 1500 or 16000",
+                ))
+            }
+        };
+        if interface < mode as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("NCM interface MTU {interface} is below {}", mode as usize),
+            ));
+        }
+        Ok(mode)
+    }
+}
 
 fn header(frame: &mut [u8], src: [u8; 6], dst: [u8; 6], kind: u8, total: usize) {
     frame[..6].copy_from_slice(&dst);
@@ -31,13 +60,25 @@ pub fn fragment(
     p: PacketSlice<'_>,
     src: [u8; 6],
     seq: &mut u32,
+    mtu: VideoMtu,
     mut emit: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     let total = p.header.len() + p.payload.len();
     if total > MAX_UDP {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut frame = [0u8; FRAME];
+    if mtu == VideoMtu::Jumbo {
+        let mut frame = [0u8; HEADER + MAX_UDP];
+        header(&mut frame, src, HOST, 1, total);
+        fragment_header(&mut frame, *seq, 0, total);
+        let split = HEADER + p.header.len();
+        frame[HEADER..split].copy_from_slice(p.header);
+        frame[split..HEADER + total].copy_from_slice(p.payload);
+        emit(&frame[..HEADER + total])?;
+        *seq = seq.wrapping_add(1);
+        return Ok(());
+    }
+    let mut frame = [0u8; HEADER + CHUNK];
     header(&mut frame, src, HOST, 1, total);
     for off in (0..total).step_by(CHUNK) {
         let len = (total - off).min(CHUNK);
@@ -99,6 +140,7 @@ pub struct Assembly {
     total: usize,
     packet: Vec<u8>,
     pub fragments: u64,
+    pub max_frame_bytes: usize,
     pub lost: u64,
     pub invalid: u64,
 }
@@ -112,10 +154,10 @@ impl Assembly {
         let seq = u32::from_be_bytes(f[22..26].try_into().ok()?);
         let off = be16(f, 26);
         let len = be16(f, 28);
+        let single = off == 0 && len == total;
+        let standard = off < total && off.is_multiple_of(CHUNK) && len == (total - off).min(CHUNK);
         if !(stream_protocol::HEADER_LEN..=MAX_UDP).contains(&total)
-            || off >= total
-            || len != (total - off).min(CHUNK)
-            || !off.is_multiple_of(CHUNK)
+            || !(single || standard)
             || f.len() != HEADER + len
         {
             self.invalid += 1;
@@ -123,6 +165,7 @@ impl Assembly {
             return None;
         }
         self.fragments += 1;
+        self.max_frame_bytes = self.max_frame_bytes.max(f.len());
         if let Some(next) = self.expected {
             if seq != next {
                 let gap = seq.wrapping_sub(next);
@@ -227,7 +270,7 @@ mod tests {
             payload: &data,
         };
         for _ in 0..2 {
-            fragment(p, [4; 6], &mut seq, |f| {
+            fragment(p, [4; 6], &mut seq, VideoMtu::Standard, |f| {
                 frames.push(f.to_vec());
                 Ok(())
             })
@@ -250,6 +293,43 @@ mod tests {
         assert_eq!(a.lost, 1);
         assert!(a.push(&frames[0][..100]).is_none());
         assert_eq!(a.invalid, 1);
+    }
+
+    #[test]
+    fn choose_mtu_and_receive_complete_jumbo() {
+        assert_eq!(VideoMtu::select(1500, None).unwrap(), VideoMtu::Standard);
+        assert_eq!(
+            VideoMtu::select(16000, Some("1500")).unwrap(),
+            VideoMtu::Standard
+        );
+        assert!(VideoMtu::select(1500, Some("16000")).is_err());
+        assert!(VideoMtu::select(16000, Some("9000")).is_err());
+        assert!(VideoMtu::select(1499, None).is_err());
+        let mtu = VideoMtu::select(16000, None).unwrap();
+        assert_eq!(mtu, VideoMtu::Jumbo);
+        let data = vec![42; MAX_UDP - stream_protocol::HEADER_LEN];
+        let p = PacketSlice {
+            header: &[7; stream_protocol::HEADER_LEN],
+            payload: &data,
+        };
+        let mut a = Assembly::default();
+        let mut seq = u32::MAX;
+        fragment(p, [4; 6], &mut seq, mtu, |f| {
+            assert_eq!(f.len(), 16002);
+            let pkt = a.push(f).unwrap();
+            assert_eq!(&pkt[..p.header.len()], p.header);
+            assert_eq!(&pkt[p.header.len()..], data);
+            assert!(a.push(&f[..f.len() - 1]).is_none());
+            let mut bad = f.to_vec();
+            fragment_header(&mut bad, 0, 1, MAX_UDP);
+            assert!(a.push(&bad).is_none());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            (seq, a.fragments, a.max_frame_bytes, a.invalid),
+            (0, 1, 16002, 2)
+        );
     }
 
     #[test]
