@@ -73,7 +73,11 @@ impl Device {
     fn request(&self, op: u8, value: u16, data: &mut [u8]) -> io::Result<()> {
         let mut count = 0;
         let setup = WINUSB_SETUP_PACKET {
-            RequestType: if op == 0x80 { 0xa1 } else { 0x21 },
+            RequestType: if matches!(op, 0x80 | 0x87) {
+                0xa1
+            } else {
+                0x21
+            },
             Request: op,
             Value: value,
             Index: 0,
@@ -197,6 +201,26 @@ impl Device {
                 d.request(0x84, 0, &mut [])?
             }
             d.request(0x86, 0, &mut d.size.to_le_bytes())?;
+            if std::env::var("UUELITE_NCM_MTU").is_ok_and(|s| s == "16000") {
+                // The CDC maximum datagram includes the 14-byte Ethernet header.
+                const DATAGRAM: u16 = ncm::VideoMtu::Jumbo as u16 + 14;
+                if d.size < u32::from(DATAGRAM) + 32 {
+                    return Err(io::Error::other(
+                        "NCM receive block too small for jumbo frames",
+                    ));
+                }
+                let mut current = [0u8; 2];
+                d.request(0x87, 0, &mut current)?;
+                println!("ncm_datagram_before={}", u16::from_le_bytes(current));
+                if u16::from_le_bytes(current) != DATAGRAM {
+                    d.request(0x88, 0, &mut DATAGRAM.to_le_bytes())?;
+                    d.request(0x87, 0, &mut current)?;
+                }
+                println!("ncm_datagram_after={}", u16::from_le_bytes(current));
+                if u16::from_le_bytes(current) != DATAGRAM {
+                    return Err(io::Error::other("NCM datagram size negotiation failed"));
+                }
+            }
             check(WinUsb_SetCurrentAlternateSetting(d.data, 1), "alt1")?;
             d.active = true;
             d.request(0x43, 15, &mut [])?;
@@ -453,6 +477,7 @@ pub fn run(rt: Arc<Runtime>, drop_permille: u64) -> io::Result<()> {
     );
     for (name, count) in [
         ("rx_fragments", reader.assembly.fragments),
+        ("max_frame_bytes", reader.assembly.max_frame_bytes as u64),
         ("lost", reader.assembly.lost),
         ("invalid", reader.assembly.invalid),
         ("bad_ntbs", reader.bad_ntbs),
