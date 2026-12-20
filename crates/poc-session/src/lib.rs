@@ -25,6 +25,8 @@ use stream_protocol::{
 pub mod audio;
 pub mod input;
 pub mod ncm;
+mod transport;
+pub use transport::{Transport, TransportGuard};
 pub mod video;
 pub const INPUT_PORT: u16 = 47002;
 
@@ -338,6 +340,10 @@ impl VideoTransport for UdpVideoTransport {
 
 #[derive(Default)]
 struct Status {
+    user_start: bool,
+    transport_open: bool,
+    alternate_profile: Option<StreamProfile>,
+    link_detail: String,
     video: video::VideoSettings,
     state: String,
     last_error: String,
@@ -389,6 +395,7 @@ fn distribution(mut v: Vec<f64>) -> serde_json::Value {
 }
 
 pub struct Runtime {
+    usb_ncm: AtomicBool,
     trace: Option<Mutex<BufWriter<File>>>,
     pub video_revision: AtomicU64,
     pub audio: audio::AudioState,
@@ -439,6 +446,7 @@ impl Runtime {
 
     pub fn new_with_profile(enabled: bool, initial_profile: StreamProfile) -> Arc<Self> {
         Arc::new(Self {
+            usb_ncm: AtomicBool::new(false),
             trace: std::env::var_os("UUELITE_TRACE").and_then(|path| {
                 File::create_new(path)
                     .map(|file| Mutex::new(BufWriter::new(file)))
@@ -513,13 +521,27 @@ impl Runtime {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
+        self.change_enabled(enabled, false)
+    }
+
+    pub fn start_from_ui(&self) {
+        self.change_enabled(true, true)
+    }
+
+    fn change_enabled(&self, enabled: bool, user_start: bool) {
+        let mut status = self.status.lock().unwrap();
         if enabled {
-            let mut status = self.status.lock().unwrap();
+            // A stopped worker may still be draining USB reads or restoring the driver.
+            if status.transport_open && !self.enabled.load(Ordering::Acquire) {
+                return;
+            }
             if status.state == "Error" {
                 status.last_error.clear();
             }
         }
+        status.user_start = user_start;
         self.enabled.store(enabled, Ordering::Release);
+        drop(status);
         self.notify_waiters();
     }
 
@@ -917,6 +939,7 @@ impl Runtime {
             "elapsed_s": self.start.elapsed().as_secs_f64(),
             "state": state,
             "enabled": self.enabled.load(Ordering::Relaxed),
+            "transport": if self.is_usb() { "usb-ncm" } else { "bridge" },
             "connected": self.connected.load(Ordering::Relaxed),
             "input_connected": self.input_connected.load(Ordering::Relaxed),
             "input_permitted": self.input_permitted.load(Ordering::Relaxed),
@@ -1184,7 +1207,7 @@ pub fn sender_with_link(
     let tx_batch: usize = std::env::var("UUELITE_TX_BATCH")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(25)
+        .unwrap_or(if runtime.is_usb() { 3 } else { 25 })
         .clamp(1, MAX_TX_BATCH);
 
     let start = Instant::now();
@@ -1232,6 +1255,9 @@ pub fn sender_with_link(
         }
         generation = next_generation;
         if !enabled {
+            if runtime.transport_open() {
+                break;
+            }
             runtime.wait_wakeup(Duration::from_millis(50));
             continue;
         }
@@ -1789,6 +1815,9 @@ pub fn receiver_with_link(
         }
         generation = next;
         if !enabled {
+            if rt.transport_open() {
+                break;
+            }
             let _ = video_recv(&mut buffer);
             for _ in 0..16 {
                 if link.recv(&mut control).is_err() {

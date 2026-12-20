@@ -57,14 +57,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?,
         })
     };
-    let rt = Runtime::new(std::env::var_os("UUELITE_AUTOSTART").is_some());
+    let rt = Runtime::new(false);
     if usb {
-        rt.input_permitted.store(false, Ordering::Release);
+        rt.select_transport(poc_session::Transport::UsbNcm);
     }
+    rt.set_enabled(std::env::var_os("UUELITE_AUTOSTART").is_some());
     let (input, input_thread) = InputSender::spawn(rt.clone(), move || {
-        if usb {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
         socket.bind(&input_bind.into())?;
         socket.connect_timeout(&input_peer.into(), Duration::from_millis(300))?;
@@ -77,11 +75,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let audio_rt = rt.clone();
     let audio = std::thread::Builder::new()
         .name("wasapi-rx".into())
-        .spawn(move || {
-            if !usb {
-                super::audio::run(audio_rt, input_bind.ip(), input_peer.ip())
-            }
-        });
+        .spawn(move || super::audio::run(audio_rt, input_bind.ip(), input_peer.ip()));
     if let Err(e) = &audio {
         rt.audio.status(0, 0, &e.to_string());
     }
@@ -92,12 +86,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             net_rt.fail(io::Error::last_os_error());
         }
         while !net_rt.quit.load(Ordering::Relaxed) {
-            if !net_rt.enabled.load(Ordering::Acquire) {
+            let Some(link) = net_rt.begin_transport() else {
                 net_rt.wait_wakeup(Duration::from_millis(200));
                 continue;
-            }
-            let result = if usb {
-                super::ncm::run(net_rt.clone(), drop_rate)
+            };
+            let result = if net_rt.is_usb() {
+                super::ncm::run(net_rt.clone(), drop_rate, link.started_from_ui)
             } else {
                 let sockets = match make_sockets() {
                     Ok(s) => s,
@@ -114,7 +108,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 WSAENETUNREACH, WSAENOBUFS,
             };
             match result {
-                Ok(()) => break,
+                Ok(()) => continue,
                 Err(e)
                     if matches!(
                         e.raw_os_error(),
@@ -165,15 +159,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let report = poc_session::reporter(rt.clone(), seconds);
-    if usb {
-        poc_control::run_stream(rt.clone(), "Windows · USB NCM / D3D12 · 仅视频".into());
-    } else {
-        poc_control::run_stream_with_audio_permission(
-            rt.clone(),
-            "Windows · D3D12 / DXGI 独立视频窗口".into(),
-            super::firewall::request,
-        );
-    }
+    poc_control::run_stream_with_audio_permission(
+        rt.clone(),
+        "Windows · D3D12 / DXGI 独立视频窗口".into(),
+        super::firewall::request,
+    );
     rt.request_quit();
     if let Ok(worker) = audio {
         let _ = worker.join();

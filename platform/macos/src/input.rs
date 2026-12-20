@@ -320,7 +320,7 @@ pub fn spawn_input_receiver(
                 }
                 rt.input_permitted.load(Ordering::Acquire)
             };
-            while !rt.quit.load(Ordering::Acquire) {
+            while !rt.quit.load(Ordering::Acquire) && !rt.is_usb() {
                 permitted();
                 match listener.accept() {
                     Ok((stream, addr)) => {

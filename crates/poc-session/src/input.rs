@@ -20,7 +20,7 @@ const IDLE_LIMIT: Duration = Duration::from_millis(1500);
 impl Runtime {
     pub fn input_session(&self) -> Option<u32> {
         self.active_session()
-            .filter(|_| self.input_permitted.load(Ordering::Acquire))
+            .filter(|_| !self.is_usb() && self.input_permitted.load(Ordering::Acquire))
     }
 }
 

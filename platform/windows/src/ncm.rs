@@ -108,7 +108,7 @@ impl Device {
         Ok(())
     }
 
-    fn open() -> io::Result<Self> {
+    fn path() -> io::Result<Option<String>> {
         let mut list = [0u16; 4096];
         let result = unsafe {
             CM_Get_Device_Interface_ListW(
@@ -119,6 +119,9 @@ impl Device {
                 0,
             )
         };
+        if result == 0 && list[0] == 0 {
+            return Ok(None);
+        }
         let mut paths = list.split(|w| *w == 0).take_while(|s| !s.is_empty());
         let path = String::from_utf16_lossy(paths.next().unwrap_or_default());
         if result != 0
@@ -131,6 +134,11 @@ impl Device {
                 "需要一台已绑定实验 WinUSB 接口的 Mac (05AC:1905)",
             ));
         }
+        Ok(Some(path))
+    }
+    fn open(jumbo: bool) -> io::Result<Self> {
+        let path = Self::path()?
+            .ok_or_else(|| io::Error::other("未找到 Mac 的 WinUSB 接口，请在设备页授权并接收"))?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -201,7 +209,7 @@ impl Device {
                 d.request(0x84, 0, &mut [])?
             }
             d.request(0x86, 0, &mut d.size.to_le_bytes())?;
-            if std::env::var("UUELITE_NCM_MTU").is_ok_and(|s| s == "16000") {
+            if jumbo {
                 // The CDC maximum datagram includes the 14-byte Ethernet header.
                 const DATAGRAM: u16 = ncm::VideoMtu::Jumbo as u16 + 14;
                 if d.size < u32::from(DATAGRAM) + 32 {
@@ -450,8 +458,28 @@ impl Reader<'_> {
     }
 }
 
-pub fn run(rt: Arc<Runtime>, drop_permille: u64) -> io::Result<()> {
-    let dev = Device::open()?;
+pub fn run(rt: Arc<Runtime>, drop_permille: u64, from_ui: bool) -> io::Result<()> {
+    let requested = std::env::var("UUELITE_NCM_MTU").ok();
+    let jumbo = match requested.as_deref() {
+        None => from_ui,
+        Some("16000") => true,
+        Some("1500") => false,
+        _ => return Err(io::Error::other("UUELITE_NCM_MTU 必须为 1500 或 16000")),
+    };
+    let stream = || receive(rt.clone(), drop_permille, jumbo);
+    if from_ui && Device::path()?.is_none() {
+        return super::ncm_binding::with_binding(&rt, stream);
+    }
+    stream()
+}
+
+fn receive(rt: Arc<Runtime>, drop_permille: u64, jumbo: bool) -> io::Result<()> {
+    let dev = Device::open(jumbo)?;
+    rt.set_link_detail(if jumbo {
+        "WinUSB  ·  MTU 16000"
+    } else {
+        "WinUSB  ·  CDC-NCM"
+    });
     let link = Link {
         dev: &dev,
         rt: &rt,

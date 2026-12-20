@@ -520,9 +520,9 @@ fn capture_loop(
             full_frame_hold: 0,
             rolling_slice: 0,
             last_sid: 0,
-            sample_interval: (force_full_env && std::env::var_os("UUELITE_NCM").is_some()).then(
-                || Duration::from_secs_f64(f64::from(profile.fps_den) / f64::from(profile.fps_num)),
-            ),
+            sample_interval: (force_full_env && rt.is_usb()).then(|| {
+                Duration::from_secs_f64(f64::from(profile.fps_den) / f64::from(profile.fps_num))
+            }),
             next_sample: None,
         }))
     } else {
@@ -534,7 +534,7 @@ fn capture_loop(
         profile,
         metal,
     });
-    while !rt.quit.load(Ordering::Acquire) {
+    while !rt.quit.load(Ordering::Acquire) && rt.enabled.load(Ordering::Acquire) {
         let Some(sid) = rt.active_session() else {
             rt.wait_wakeup(Duration::from_millis(100));
             continue;
@@ -565,27 +565,28 @@ fn capture_loop(
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let ncm = std::env::var("UUELITE_NCM").ok();
-    let usb = ncm.is_some();
     let main_display = super::capture::main_display();
     let display = display_stream::display_info(main_display);
-    let profile = std::env::var("UUELITE_PROFILE")
+    let preset = std::env::var("UUELITE_PROFILE")
         .ok()
-        .and_then(|s| StreamProfile::from_name(&s))
-        .or_else(|| usb.then(StreamProfile::p4_4k60_12bpp))
+        .and_then(|s| StreamProfile::from_name(&s));
+    let profile = preset
+        .clone()
         .or_else(|| display.and_then(StreamProfile::default_for_display))
         .unwrap_or_else(StreamProfile::p4_4k144_12bpp);
     let peer = std::env::var("UUELITE_PEER").unwrap_or("169.254.40.73".into());
     let bind = std::env::var("UUELITE_BIND").unwrap_or("169.254.161.184".into());
-    let rt = Runtime::new_with_profile(std::env::var_os("UUELITE_AUTOSTART").is_some(), profile);
+    let rt = Runtime::new_with_profile(false, profile);
     if let Some(info) = display {
         rt.set_local_display(info);
     }
-    let mtu_note = if let Some(iface) = &ncm {
-        rt.input_permitted.store(false, Ordering::Release);
-        format!("USB NCM · {iface} · 仅视频")
-    } else {
-        check_and_warn_mtu(&rt)
-    };
+    if ncm.is_some() {
+        rt.select_transport(poc_session::Transport::UsbNcm);
+        if let Some(profile) = preset {
+            rt.set_active_profile(profile);
+        }
+    }
+    rt.set_enabled(std::env::var_os("UUELITE_AUTOSTART").is_some());
     let input_bind = bind.parse()?;
     let input_peer = peer.parse()?;
     let make_sockets = move || -> io::Result<(UdpSocket, SendmsgXVideoTransport)> {
@@ -601,10 +602,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let input_rt = rt.clone();
     let input_thread = std::thread::spawn(move || {
-        if usb {
-            return;
-        }
         while !input_rt.quit.load(Ordering::Acquire) {
+            if input_rt.is_usb() || !input_rt.enabled.load(Ordering::Acquire) {
+                input_rt.wait_wakeup(Duration::from_millis(200));
+                continue;
+            }
             match super::input::spawn_input_receiver(
                 input_rt.clone(),
                 input_bind,
@@ -613,7 +615,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 Ok(h) => {
                     let _ = h.join();
-                    break;
+                    continue;
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(500)),
             }
@@ -622,29 +624,27 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let audio_rt = rt.clone();
     let audio = std::thread::Builder::new()
         .name("coreaudio-tx".into())
-        .spawn(move || {
-            if !usb {
-                super::audio::run(audio_rt, input_bind, input_peer)
-            }
-        });
+        .spawn(move || super::audio::run(audio_rt, input_bind, input_peer));
     if let Err(e) = &audio {
         rt.audio.status(0, 0, &e.to_string());
     }
     let net_rt = rt.clone();
     let network = std::thread::spawn(move || {
         while !net_rt.quit.load(Ordering::Relaxed) {
-            if !net_rt.enabled.load(Ordering::Acquire) {
+            let Some(_link) = net_rt.begin_transport() else {
                 net_rt.wait_wakeup(Duration::from_millis(200));
                 continue;
-            }
+            };
+            let usb = net_rt.is_usb();
             if !super::capture::screen_access() {
                 net_rt.fail("请在系统设置中允许 uuElite 录制屏幕，再重新启动应用");
                 net_rt.set_enabled(false);
                 continue;
             }
-            let result = if let Some(name) = &ncm {
-                super::ncm::run(net_rt.clone(), name)
+            let result = if usb {
+                super::ncm::run(net_rt.clone(), ncm.as_deref())
             } else {
+                net_rt.set_link_detail(check_and_warn_mtu(&net_rt));
                 let (control, video) = match make_sockets() {
                     Ok(s) => s,
                     Err(e) => {
@@ -656,7 +656,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 poc_session::sender_with_transport(net_rt.clone(), control, video)
             };
             match result {
-                Ok(()) => break,
+                Ok(()) => continue,
                 Err(e)
                     if matches!(
                         e.raw_os_error(),
@@ -673,9 +673,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     net_rt.clear();
                     net_rt.state("Reconnecting");
                     println!("network_retry={e}");
-                    if !usb {
-                        let _ = check_and_warn_mtu(&net_rt);
-                    }
                     std::thread::sleep(Duration::from_millis(200));
                 }
                 Err(e) => {
@@ -706,7 +703,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let report = poc_session::reporter(rt.clone(), seconds);
-    let status_banner = format!("macOS · CGDisplayStream · {mtu_note}");
+    let status_banner = "macOS · CGDisplayStream / Metal".to_string();
     poc_control::run_stream(rt.clone(), status_banner);
     rt.request_quit();
     network.join().map_err(|_| "sender thread panicked")?;

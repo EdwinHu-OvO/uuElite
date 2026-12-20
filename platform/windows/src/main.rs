@@ -11,6 +11,8 @@ mod keyboard;
 #[cfg(windows)]
 mod ncm;
 #[cfg(windows)]
+mod ncm_binding;
+#[cfg(windows)]
 mod present;
 #[cfg(windows)]
 mod streaming;
@@ -18,6 +20,8 @@ mod streaming;
 mod viewport;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    ncm_binding::handle_command();
     #[cfg(windows)]
     firewall::handle_command();
     #[cfg(windows)]

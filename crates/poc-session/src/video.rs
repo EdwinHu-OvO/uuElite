@@ -103,7 +103,7 @@ impl StreamProfile {
 pub(super) struct VideoSettings {
     local: Option<DisplayInfo>,
     remote: Option<DisplayInfo>,
-    pending: Option<(VideoTarget, Instant)>,
+    pub(super) pending: Option<(VideoTarget, Instant)>,
 }
 
 impl Runtime {

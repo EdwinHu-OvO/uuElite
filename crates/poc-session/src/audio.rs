@@ -58,6 +58,9 @@ impl AudioState {
 
 impl Runtime {
     pub fn audio_session(&self) -> Option<(u32, Rate)> {
+        if self.is_usb() {
+            return None;
+        }
         Some((
             self.active_session()?,
             Rate::from_hz(self.audio.requested.load(Ordering::Acquire))?,

@@ -148,8 +148,7 @@ pub fn run(
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(if compressed { 6 } else { 3 })
         .clamp(3, 8);
-    let oversample = std::env::var_os("UUELITE_NCM").is_some()
-        && std::env::var("UUELITE_FULL_FRAME").is_ok_and(|v| v == "1");
+    let oversample = rt.is_usb() && std::env::var("UUELITE_FULL_FRAME").is_ok_and(|v| v == "1");
     let fps = std::env::var("UUELITE_MIN_FRAME_FPS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())

@@ -184,7 +184,7 @@ impl VideoTransport for Video {
         Ok(packets.len())
     }
     fn pacing_mbps(&self) -> Option<u64> {
-        Some(850)
+        Some(ncm::PACING_MBPS)
     }
 }
 impl Drop for Video {
@@ -194,21 +194,21 @@ impl Drop for Video {
     }
 }
 
-fn interface(name: &str) -> io::Result<([u8; 6], usize)> {
-    let devices = Command::new("/usr/sbin/ioreg")
-        .args(["-r", "-c", "AppleUSBDeviceNCM11Data", "-w0"])
-        .output()?;
-    if !name.starts_with("en")
-        || !name[2..].bytes().all(|b| b.is_ascii_digit())
-        || !String::from_utf8_lossy(&devices.stdout)
-            .contains(&format!("+-o {name}  <class IOEthernetInterface,"))
-    {
-        return Err(io::Error::other(
-            "select a Mac USB NCM device interface, e.g. en3",
-        ));
-    }
+fn ncm_names(tree: &str) -> impl Iterator<Item = &str> {
+    tree.lines().filter_map(|line| {
+        let (_, node) = line.split_once("+-o ")?;
+        let (name, _) = node.split_once("  <class IOEthernetInterface,")?;
+        let digits = name.strip_prefix("en")?;
+        (!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())).then_some(name)
+    })
+}
+
+fn interface(name: &str) -> io::Result<Option<([u8; 6], usize)>> {
     let info = Command::new("/sbin/ifconfig").arg(name).output()?;
     let text = String::from_utf8_lossy(&info.stdout);
+    if !text.lines().any(|line| line.trim() == "status: active") {
+        return Ok(None);
+    }
     let mtu = text
         .lines()
         .next()
@@ -226,16 +226,47 @@ fn interface(name: &str) -> io::Result<([u8; 6], usize)> {
         .collect::<io::Result<Vec<_>>>()?
         .try_into()
         .map_err(|_| io::ErrorKind::InvalidData)?;
-    Ok((addr, mtu))
+    Ok(Some((addr, mtu)))
 }
 
-pub fn run(rt: Arc<Runtime>, name: &str) -> io::Result<()> {
-    let (addr, interface_mtu) = interface(name)?;
+fn discover(preferred: Option<&str>) -> io::Result<Option<(String, [u8; 6], usize)>> {
+    let devices = Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-c", "AppleUSBDeviceNCM11Data", "-w0"])
+        .output()?;
+    let tree = String::from_utf8_lossy(&devices.stdout);
+    let mut found = None;
+    for name in ncm_names(&tree).filter(|&name| preferred.is_none_or(|p| p == name)) {
+        if let Some((addr, mtu)) = interface(name)? {
+            if found.is_some() {
+                return Err(io::Error::other(
+                    "发现多个活动 USB 接口，请仅连接一台接收设备",
+                ));
+            }
+            found = Some((name.to_string(), addr, mtu));
+        }
+    }
+    Ok(found)
+}
+
+pub fn run(rt: Arc<Runtime>, preferred: Option<&str>) -> io::Result<()> {
+    use std::{sync::atomic::Ordering, time::Duration};
+    rt.set_link_detail("等待 Windows 启动 USB 接收");
+    let (name, addr, interface_mtu) = loop {
+        if !rt.enabled.load(Ordering::Acquire) || rt.quit.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(link) = discover(preferred)? {
+            break link;
+        }
+        rt.wait_wakeup(Duration::from_millis(750));
+    };
     let requested = std::env::var("UUELITE_NCM_MTU").ok();
     let mtu = ncm::VideoMtu::select(interface_mtu, requested.as_deref())?;
     rt.trace("interface_mtu", interface_mtu as u64, Instant::now());
     rt.trace("video_mtu", mtu as u64, Instant::now());
-    let (cap, file) = Capture::open(name)?;
+    let (cap, file) = Capture::open(&name)
+        .map_err(|e| io::Error::other(format!("无法打开 {name}，请检查 BPF 读写权限 · {e}")))?;
+    rt.set_link_detail(format!("{name}  ·  MTU {}", mtu as usize));
     let ctrl = Control {
         cap,
         file: file.try_clone()?,
@@ -250,4 +281,15 @@ pub fn run(rt: Arc<Runtime>, name: &str) -> io::Result<()> {
         rt: rt.clone(),
     };
     poc_session::sender_with_link(rt, ctrl, video)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_ethernet_children_of_ncm_tree() {
+        let tree = "+-o AppleUSBDeviceNCM11Data  <class AppleUSBDeviceNCM11Data,\n  +-o en3  <class IOEthernetInterface,\n  +-o en4  <class IOEthernetInterface,\n  +-o en5  <class Other,";
+        assert_eq!(ncm_names(tree).collect::<Vec<_>>(), ["en3", "en4"]);
+    }
 }

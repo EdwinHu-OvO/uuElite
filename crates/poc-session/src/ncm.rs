@@ -4,6 +4,7 @@ use super::{PacketSlice, MAX_UDP};
 use std::io;
 
 pub const HOST: [u8; 6] = [2, 0x55, 0x55, 0x45, 0x4c, 1];
+pub const PACING_MBPS: u64 = 820;
 pub const MAC_CONTROL: u8 = 2;
 pub const HOST_CONTROL: u8 = 3;
 const HEADER: usize = 30;
