@@ -240,6 +240,51 @@ impl Control {
             .map_or(self.running, |rt| rt.enabled.load(Ordering::Acquire))
     }
 
+    fn usb(&self) -> bool {
+        self.runtime.as_ref().is_some_and(|rt| rt.is_usb())
+    }
+
+    fn stopping(&self) -> bool {
+        !self.enabled() && self.runtime.as_ref().is_some_and(|rt| rt.transport_open())
+    }
+
+    fn transport_options(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        use poc_session::Transport;
+        let locked = self.enabled() || self.stopping();
+        let mut options = row().gap_0p5().p_0p5().rounded(px(6.)).bg(t.sidebar);
+        for (name, mode) in [
+            ("Thunderbolt / USB4", Transport::Bridge),
+            ("USB NCM", Transport::UsbNcm),
+        ] {
+            let selected = self.usb() == (mode == Transport::UsbNcm);
+            let option = t
+                .option(name, selected)
+                .when(locked, |d| {
+                    d.cursor_default().when(!selected, |d| d.opacity(0.55))
+                })
+                .when(!locked && !selected, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(rt) = &this.runtime
+                            && rt.select_transport(mode)
+                        {
+                            this.video_draft = None;
+                            this.cached_metrics = None;
+                            cx.notify();
+                        }
+                    }))
+                });
+            options = options.child(option);
+        }
+        row().gap_3().child(options).when(locked, |d| {
+            d.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t.muted)
+                    .child("停止后可切换"),
+            )
+        })
+    }
+
     fn connected(&self) -> bool {
         self.enabled()
             && self
@@ -256,7 +301,9 @@ impl Control {
                 (t.muted, "本地诊断")
             };
         }
-        if !self.enabled() {
+        if self.stopping() {
+            (t.muted, "正在停止")
+        } else if !self.enabled() {
             (t.muted, "已停止")
         } else if self.connected() {
             (t.success, if MAC { "正在发送" } else { "正在接收" })
@@ -281,12 +328,16 @@ impl Control {
     }
 
     fn actions(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        if self.stopping() {
+            return row().h(px(32.)).text_color(t.muted).child("正在释放连接…");
+        }
         let active = self.enabled();
         let stream = self.runtime.is_some();
         let label = match (active, stream, MAC) {
             (true, _, _) => "停止",
             (false, false, _) => "开始诊断",
             (false, true, true) => "开始发送",
+            (false, true, false) if self.usb() => "授权并接收",
             (false, true, false) => "开始接收",
         };
         let image: &[u8] = if active {
@@ -344,7 +395,11 @@ impl Control {
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(rt) = &this.runtime {
-                            rt.set_enabled(!active);
+                            if active {
+                                rt.set_enabled(false);
+                            } else {
+                                rt.start_from_ui();
+                            }
                         } else {
                             this.running = !active;
                         }
@@ -469,7 +524,11 @@ impl Control {
         } else {
             "macOS 发送端"
         };
-        let description = if MAC {
+        let usb = self.usb();
+        let detail = self.runtime.as_ref().unwrap().link_detail();
+        let description = if usb {
+            "USB 直连仅传输视频。请在两端选择 USB NCM，先启动 Windows 接收端。"
+        } else if MAC {
             "通过 Thunderbolt / USB4 网桥发送 Mac 桌面"
         } else {
             "通过 Thunderbolt / USB4 网桥接收 Mac 桌面"
@@ -486,20 +545,35 @@ impl Control {
                     column()
                         .gap_0p5()
                         .child(div().font_weight(FontWeight::MEDIUM).child(peer))
-                        .child(div().text_color(t.muted).child(self.peer.clone())),
+                        .child(div().text_color(t.muted).child(if usb {
+                            if detail.is_empty() {
+                                "USB NCM  ·  仅视频".to_string()
+                            } else {
+                                detail
+                            }
+                        } else {
+                            self.peer.clone()
+                        })),
                 )
                 .child(div().flex_1())
                 .child(div().text_color(t.muted).child(status)),
         );
         let connection = t
             .group()
-            .child(t.row("视频档位", profile, true))
-            .child(t.row("视频与控制", "UDP 47000  /  47001", false))
-            .child(t.row(
+            .child(t.row("传输方式", self.transport_options(t, cx), true))
+            .child(t.row("视频档位", profile, false))
+            .child(t.row("视频与控制", if usb { "USB Bulk  /  CDC-NCM" } else { "UDP 47000  /  47001" }, false))
+            .when(!usb, |d| d.child(t.row(
                 "键盘与鼠标",
                 format!("TCP 47002  ·  {}", self.input_status()),
                 false,
-            ))
+            )))
+            .when(usb, |d| d.child(t.row(
+                if MAC { "接口" } else { "设备授权" },
+                if MAC { "自动检测已启用的 USB 接口，需要屏幕录制与 BPF 读写权限。" }
+                else { "接收期间临时使用 WinUSB，占用 Mac 的 USB 复合设备。停止后恢复，请保持连接。" },
+                false,
+            )))
             .child(
                 row()
                     .border_t_1()
@@ -551,8 +625,13 @@ impl Control {
                     .child(device),
             )
             .child(t.section("连接", connection))
-            .child(t.section("系统音频", audio_group))
-            .when(!MAC, |d| {
+            .when(!usb, |d| d.child(t.section("系统音频", audio_group)))
+            .when(usb, |d| {
+                d.child(div().text_size(px(12.)).text_color(t.muted).child(
+                "USB NCM 暂不支持音频和键鼠回传。需要这些功能时，请切换至 Thunderbolt / USB4 网桥。"
+            ))
+            })
+            .when(!MAC && !usb, |d| {
                 d.child(
                     div()
                         .text_size(px(12.))
@@ -590,7 +669,19 @@ impl Control {
             / m["packets"].as_f64().unwrap_or(1.).max(1.);
         let mut metrics = t
             .group()
-            .child(t.row("本机地址", self.bind.clone(), true))
+            .child(t.row(
+                if self.usb() {
+                    "传输方式"
+                } else {
+                    "本机地址"
+                },
+                if self.usb() {
+                    "USB NCM".to_string()
+                } else {
+                    self.bind.clone()
+                },
+                true,
+            ))
             .child(t.row(
                 "运行时间",
                 format!("{:.0} 秒", m["elapsed_s"].as_f64().unwrap_or(0.)),
@@ -624,14 +715,16 @@ impl Control {
                 ),
                 false,
             ))
-            .child(t.row(
-                "音频包",
-                format!(
-                    "{}  ·  丢弃或缺失 {}",
-                    m["audio"]["packets"], m["audio"]["dropped"]
-                ),
-                false,
-            ));
+            .when(!self.usb(), |d| {
+                d.child(t.row(
+                    "音频包",
+                    format!(
+                        "{}  ·  丢弃或缺失 {}",
+                        m["audio"]["packets"], m["audio"]["dropped"]
+                    ),
+                    false,
+                ))
+            });
         if let Some(path) = m["log_path"].as_str().filter(|s| !s.is_empty()) {
             metrics = metrics.child(t.row("会话日志", path.to_string(), false));
         }
@@ -734,7 +827,11 @@ impl Control {
         }
         if poc_session::StreamProfile::for_target(draft).is_some_and(|profile| {
             profile.frame_bytes as u64 * u64::from(draft.fps)
-                > profile.default_pacing_mbps * 1_000_000
+                > (if self.usb() {
+                    poc_session::ncm::PACING_MBPS
+                } else {
+                    profile.default_pacing_mbps
+                }) * 1_000_000
         }) {
             hints.push("全帧流量超过默认发送预算，可降低帧率");
         }
@@ -856,13 +953,22 @@ impl Control {
                 t.section(
                     "串流",
                     t.group()
-                        .child(t.row("系统音频", row().child(audio), true))
-                        .child(t.row("音频格式", "PCM 16 bit  ·  立体声  ·  5 ms / 包", false))
-                        .child(t.row("性能统计", row().child(stats), false)),
+                        .when(!self.usb(), |d| {
+                            d.child(t.row("系统音频", row().child(audio), true))
+                                .child(t.row(
+                                    "音频格式",
+                                    "PCM 16 bit  ·  立体声  ·  5 ms / 包",
+                                    false,
+                                ))
+                        })
+                        .child(t.row("性能统计", row().child(stats), self.usb())),
                 ),
             );
         }
-        if !MAC && let Some(rt) = &self.runtime {
+        if !MAC
+            && !self.usb()
+            && let Some(rt) = &self.runtime
+        {
             let swap = rt.swap_ctrl_cmd.load(Ordering::Relaxed);
             let mut keys = row().gap_0p5().p_0p5().rounded(px(6.)).bg(t.sidebar);
             for (label, enabled) in [("Ctrl → Command", true), ("Ctrl → Control", false)] {
@@ -904,13 +1010,16 @@ impl Control {
             Page::Settings => self.settings(&t, cx),
             Page::About => column()
                 .gap_5()
-                .child(t.heading("uuElite", "通过 Thunderbolt / USB4 网桥连接 Mac 和 Windows"))
+                .child(t.heading(
+                    "uuElite",
+                    "通过 Thunderbolt / USB4 网桥或 USB NCM 连接 Mac 和 Windows",
+                ))
                 .child(
                     t.group()
                         .child(t.row("版本", format!("v{VERSION}"), true))
                         .child(t.row("界面", "Rust · GPUI 0.3.0", false))
-                        .child(t.row("视频与音频", "macOS → Windows", false))
-                        .child(t.row("键鼠", "Windows → macOS", false))
+                        .child(t.row("视频", "macOS → Windows", false))
+                        .child(t.row("网桥功能", "系统音频与 Windows → macOS 键鼠回传", false))
                         .child(t.row("致谢", "uulan · jizizr  /  Lucide Icons", false)),
                 ),
         };
@@ -938,7 +1047,8 @@ impl Control {
             .border_color(t.border)
             .child(dot(color))
             .child(status)
-            .when(self.runtime.is_some(), |d| {
+            .when(self.usb(), |d| d.child("  ·  USB NCM  ·  仅视频"))
+            .when(self.runtime.is_some() && !self.usb(), |d| {
                 d.child(format!("  ·  键鼠 {}", self.input_status()))
             })
             .child(

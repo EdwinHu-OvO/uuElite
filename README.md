@@ -1,6 +1,15 @@
 # uuElite
 
-uuElite 是一个面向 Thunderbolt / USB4 直连的低延迟近无损桌面串流项目，当前特化 **macOS 发起串流、Windows 接收画面** 的使用场景，在单线网桥上实现 4K144 10-bit 桌面画面串流与反向低延迟控制。
+uuElite 用于 **macOS 发起串流、Windows 接收画面**。默认通过 Thunderbolt / USB4 网桥传输视频、音频和反向键鼠控制。两端也可在「设备 → 传输方式」选择 USB NCM 直连，目前仅支持视频。
+
+### 通过 USB NCM 连接
+
+1. 用支持高速数据的 USB-C 线连接两台设备。两端均停止串流并选择「USB NCM」。Mac 需要屏幕录制和 BPF 读写权限，目前验证的设备为 Apple `05AC:1905`，USB 10 Gb/s。
+2. Windows 点击「授权并接收」。如果尚未绑定 WinUSB，按系统提示确认 UAC。接收期间将临时占用该 Mac 的 USB 复合设备。确认显示「WinUSB · MTU 16000」。
+3. Mac 点击「开始发送」。发送端自动识别活动的 USB NCM 接口，默认档位为 3840 × 2160、60 fps。两端应显示一致的 MTU，Windows 独立视频窗口支持 F11。
+4. 先停止发送，再停止接收。待 Windows 显示「已停止」后再拔线或切回网桥。程序仅恢复自己临时切换的驱动。如果提示恢复失败，请在设备管理器中检查该 Mac 的 USB 复合设备驱动。
+
+当前选择仅在本次运行有效。请仅用于可信设备直连。详见[传输方式与授权](docs/records/2026-12-20-transport-selection.md)和[4K60 短测结论](docs/records/2026-12-20-usb-ncm-jumbo.md)。
 
 PoC 的 P0–P4 验收及功耗数据来自此前的 ScreenCaptureKit 版本。当前实时路径已改用 CGDisplayStream，并加入 TCP 键鼠和独立 UDP 系统音频。新版的帧率、功耗、音画同步和交互延迟仍待双机实测。
 

@@ -19,6 +19,7 @@ Agent 开始任务时先阅读仓库根目录的 [AGENTS.md](../AGENTS.md)，再
 
 ## 过程记录
 
+- [客户端传输方式选择（2026-12-20）](records/2026-12-20-transport-selection.md) 记录网桥和 USB NCM 的切换、授权与资源释放边界。
 - [USB NCM 巨帧复测（2026-12-20）](records/2026-12-20-usb-ncm-jumbo.md) 对比 MTU 1500 和 16000 的 4K60 实测结果。
 - [USB NCM 传输（2026-12-19）](records/2026-12-19-usb-ncm-stream.md) 记录以太网分片、控制包、USB 端点和计时边界。
 - [Windows 视频等比呈现和前台键盘（2026-12-18）](records/2026-12-18-video-viewport-raw-keyboard.md) 记录黑边坐标、Raw Input 与系统快捷键边界。
